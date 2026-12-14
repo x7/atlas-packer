@@ -1,6 +1,6 @@
 import { HEURISTICS } from './pack.js';
-import { isImage, loadSprite, prepare, frameName, ignoreTest } from './sprites.js';
-import { collect, assemble, packRects, renderPage, imageName, imageType, findSequences, sequenceName, spriteSettingsOf, canRotate, placedSize, IMAGE_TYPES, PIVOTS } from './atlas.js';
+import { isImage, loadSprite, frameName, ignoreTest } from './sprites.js';
+import { collect, prepareFor, assemble, packRects, renderPage, imageName, imageType, findSequences, sequenceName, spriteSettingsOf, canRotate, placedSize, IMAGE_TYPES, PIVOTS } from './atlas.js';
 import { FORMATS, dataFiles, loaderCode, codeTitle } from './formats.js';
 import { zip } from './zip.js';
 import { encodePng, toCanvas } from './pixels.js';
@@ -375,7 +375,7 @@ function renderStats() {
 }
 
 function spriteRow(sprite, frameOf) {
-    const prep = prepare(sprite, state.settings);
+    const prep = prepareFor(sprite, state.settings);
     const thumb = h('canvas', { width: 28, height: 28 });
     const ratio = Math.min(28 / sprite.width, 28 / sprite.height, 1);
     thumb.width = Math.max(1, Math.round(sprite.width * ratio));

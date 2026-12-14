@@ -42,6 +42,12 @@ export function placedSize(frame) {
     return frame.rotated ? { width: height, height: width } : { width, height };
 }
 
+export function prepareFor(sprite, settings) {
+    const sliced = sliceOf(spriteSettingsOf(settings, sprite.path));
+
+    return prepare(sprite, sliced ? { ...settings, trim: false } : settings);
+}
+
 export const APP = { app: 'Atlas Packer', version: '1.0.0', url: 'https://github.com/x7/Atlas-Packer' };
 
 // one item per unique sprite, sized with padding and extrude so the packer only sees rectangles
@@ -50,7 +56,7 @@ export function collect(sprites, settings) {
     const items = new Map();
     for (const sprite of sprites) {
         const sliced = sliceOf(spriteSettingsOf(settings, sprite.path));
-        const prep = prepare(sprite, sliced ? { ...settings, trim: false } : settings);
+        const prep = prepareFor(sprite, settings);
         const name = frameName(sprite.path, settings);
         let key = settings.dedupe ? prep.hash : 'sprite' + sprite.id;
         const member = { name, id: sprite.id, prep, path: sprite.path };
