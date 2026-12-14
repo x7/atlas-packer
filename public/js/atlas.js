@@ -214,24 +214,38 @@ function scale9(slice, size, factor) {
     return { x: left, y: top, w: Math.max(0, size.w - left - right), h: Math.max(0, size.h - top - bottom) };
 }
 
+export function sourceBox(prep, settings) {
+    const { trim, sourceW, sourceH } = prep;
+    if(settings.trimMode === 'crop') {
+        return { x: 0, y: 0, w: trim.width, h: trim.height };
+    }
+
+    return { x: trim.x, y: trim.y, w: sourceW, h: sourceH };
+}
+
+export function pivotOf(settings, path) {
+    const pivot = PIVOTS[spriteSettingsOf(settings, path).pivot || settings.pivot];
+
+    return pivot && pivot.x !== undefined ? { x: pivot.x, y: pivot.y } : null;
+}
+
 function frameEntry(frame, member, settings) {
-    const { trim, sourceW, sourceH } = member.prep;
-    const crop = settings.trimMode === 'crop';
+    const { trim } = member.prep;
+    const box = sourceBox(member.prep, settings);
     const ret = {
         filename: member.name,
         frame: { x: frame.x, y: frame.y, w: trim.width, h: trim.height },
         rotated: Boolean(frame.rotated),
-        trimmed: !crop && (trim.width !== sourceW || trim.height !== sourceH),
-        spriteSourceSize: crop ? { x: 0, y: 0, w: trim.width, h: trim.height } : { x: trim.x, y: trim.y, w: trim.width, h: trim.height },
-        sourceSize: crop ? { w: trim.width, h: trim.height } : { w: sourceW, h: sourceH },
+        trimmed: trim.width !== box.w || trim.height !== box.h,
+        spriteSourceSize: { x: box.x, y: box.y, w: trim.width, h: trim.height },
+        sourceSize: { w: box.w, h: box.h },
     };
-    const per = spriteSettingsOf(settings, member.path);
-    const pivot = PIVOTS[per.pivot || settings.pivot];
-    if(pivot && pivot.x !== undefined) {
-        ret.pivot = { x: pivot.x, y: pivot.y };
+    const pivot = pivotOf(settings, member.path);
+    if(pivot) {
+        ret.pivot = pivot;
     }
 
-    const slice = sliceOf(per);
+    const slice = sliceOf(spriteSettingsOf(settings, member.path));
     if(slice) {
         ret.scale9Borders = scale9(slice, ret.sourceSize, settings.scale || 1);
     }

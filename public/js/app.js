@@ -1,6 +1,6 @@
 import { HEURISTICS } from './pack.js';
 import { isImage, loadSprite, frameName, ignoreTest } from './sprites.js';
-import { collect, prepareFor, assemble, packRects, renderPage, imageName, imageType, findSequences, sequenceName, spriteSettingsOf, canRotate, placedSize, IMAGE_TYPES, PIVOTS } from './atlas.js';
+import { collect, prepareFor, sourceBox, pivotOf, assemble, packRects, renderPage, imageName, imageType, findSequences, sequenceName, spriteSettingsOf, canRotate, placedSize, IMAGE_TYPES, PIVOTS } from './atlas.js';
 import { FORMATS, dataFiles, loaderCode, codeTitle } from './formats.js';
 import { zip } from './zip.js';
 import { encodePng, toCanvas } from './pixels.js';
@@ -430,7 +430,7 @@ const framesBySprite = perResult(() => {
 
 const framesByName = perResult(() => {
     const ret = new Map();
-    eachFrame((frame, page) => frame.members.forEach((member) => ret.set(member.name, { page, x: frame.x, y: frame.y, rotated: frame.rotated, prep: member.prep })));
+    eachFrame((frame, page) => frame.members.forEach((member) => ret.set(member.name, { page, x: frame.x, y: frame.y, rotated: frame.rotated, prep: member.prep, path: member.path })));
 
     return ret;
 });
@@ -948,6 +948,13 @@ function seqLabel(seq) {
     return `${sequenceName(seq) || 'frames'}${seq.suffix} (${seq.count})`;
 }
 
+function animBox(frame) {
+    const box = sourceBox(frame.prep, state.settings);
+    const pivot = pivotOf(state.settings, frame.path) || { x: 0.5, y: 0.5 };
+
+    return { ...box, px: pivot.x * box.w, py: pivot.y * box.h };
+}
+
 function drawAnimFrame(canvas, seq, idx) {
     const lookup = framesByName();
     const frames = seq.names.map((name) => lookup.get(name)).filter(Boolean);
@@ -956,8 +963,10 @@ function drawAnimFrame(canvas, seq, idx) {
         return;
     }
 
-    const width = Math.max(...frames.map((item) => item.prep.sourceW));
-    const height = Math.max(...frames.map((item) => item.prep.sourceH));
+    const boxes = frames.map(animBox);
+    const before = { x: Math.max(...boxes.map((box) => box.px)), y: Math.max(...boxes.map((box) => box.py)) };
+    const width = before.x + Math.max(...boxes.map((box) => box.w - box.px));
+    const height = before.y + Math.max(...boxes.map((box) => box.h - box.py));
     const dpr = window.devicePixelRatio || 1;
     canvas.width = Math.round(canvas.clientWidth * dpr);
     canvas.height = Math.round(canvas.clientHeight * dpr);
@@ -966,10 +975,10 @@ function drawAnimFrame(canvas, seq, idx) {
     const ratio = fit >= 1 ? Math.floor(fit) : fit;
     const left = Math.round((canvas.width - width * ratio) / 2);
     const top = Math.round((canvas.height - height * ratio) / 2);
-    const { trim } = frame.prep;
+    const box = animBox(frame);
     const ctx = canvas.getContext('2d');
     ctx.imageSmoothingEnabled = ratio < 1;
-    drawFrame(ctx, state.pageImages[frame.page].canvas, frame, left + trim.x * ratio, top + trim.y * ratio, ratio);
+    drawFrame(ctx, state.pageImages[frame.page].canvas, frame, left + (before.x - box.px + box.x) * ratio, top + (before.y - box.py + box.y) * ratio, ratio);
 }
 
 function drawFrame(ctx, page, frame, dx, dy, ratio) {
