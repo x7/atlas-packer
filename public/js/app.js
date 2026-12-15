@@ -21,6 +21,10 @@ const DEFAULTS = {
 
 const $ = (selector) => document.querySelector(selector);
 
+function withoutProject(settings) {
+    return { ...settings, source: '', spriteSettings: {} };
+}
+
 function h(tag, attrs = {}, ...children) {
     const node = document.createElement(tag);
     for (const [key, value] of Object.entries(attrs)) {
@@ -55,7 +59,7 @@ const store = {
 
 const state = {
     sprites: [],
-    settings: store.get(SETTINGS_KEY, DEFAULTS),
+    settings: withoutProject(store.get(SETTINGS_KEY, DEFAULTS)),
     view: store.get(VIEW_KEY, { background: 'checker', outlines: true, closed: [], sort: 'name' }),
     result: null,
     pageImages: [],
@@ -1320,7 +1324,7 @@ async function newProject() {
     state.unreadable = new Set();
     state.selected = null;
     state.fitted = false;
-    state.settings = { ...state.settings, source: '', spriteSettings: {} };
+    state.settings = withoutProject(state.settings);
     store.set(SETTINGS_KEY, state.settings);
     store.set(LAST_KEY, {});
     renderSettings();
