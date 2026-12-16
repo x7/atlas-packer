@@ -287,8 +287,14 @@ function cssSafe(text) {
     return text.replace(/[^\p{L}\p{M}\p{N}_-]+/gu, '-');
 }
 
+function cssBase(settings) {
+    const base = cssSafe(settings.name);
+
+    return /^-?(\d|$)/.test(base) ? `_${base}` : base;
+}
+
 function cssClass(settings, name) {
-    return `${cssSafe(settings.name)}-${cssSafe(name)}`;
+    return `${cssBase(settings)}-${cssSafe(name)}`;
 }
 
 function offset(value) {
@@ -305,7 +311,7 @@ function cssRule(settings, entry, image) {
 function cssFiles(pages, settings) {
     const count = pages.length;
     const rules = pages.flatMap((page, idx) => pageEntries(page, settings).map((entry) => cssRule(settings, entry, imageName(settings, idx, count))));
-    const base = cssSafe(settings.name);
+    const base = cssBase(settings);
     const head = [`/* ${APP.app}: use class="${base} ${cssClass(settings, 'name')}" */`, `.${base} { display: inline-block; background-repeat: no-repeat; }`];
 
     return [{ name: `${settings.name}.css`, text: [...head, ...rules].join('\n') + '\n' }];
@@ -315,7 +321,7 @@ function cssCode(pages, settings) {
     return [
         `<link rel="stylesheet" href="${settings.name}.css">`,
         '',
-        `<span class="${cssSafe(settings.name)} ${cssClass(settings, allNames(pages)[0])}"></span>`,
+        `<span class="${cssBase(settings)} ${cssClass(settings, allNames(pages)[0])}"></span>`,
     ].join('\n');
 }
 
