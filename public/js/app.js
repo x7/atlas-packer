@@ -76,6 +76,7 @@ const state = {
     unreadable: new Set(),
     sourceError: '',
     loading: false,
+    offline: false,
 };
 
 async function readEntry(entry, prefix = '') {
@@ -1250,7 +1251,7 @@ async function uploadSprites(id) {
 }
 
 async function writeProject() {
-    if (state.loading || (!state.project && !state.sprites.length)) {
+    if (state.loading || state.offline || (!state.project && !state.sprites.length)) {
         return;
     }
     if (!state.project) {
@@ -1336,9 +1337,10 @@ async function newProject() {
 
 async function reopenLast() {
     const last = store.get(LAST_KEY, {}).id;
-    const list = last ? await fetchList() : null;
-    const found = Boolean(list) && list.projects.some((project) => project.id === last);
-    if(list && !list.offline && !found) {
+    const list = await fetchList();
+    state.offline = Boolean(list.offline);
+    const found = list.projects.some((project) => project.id === last);
+    if(!list.offline && !found) {
         store.set(LAST_KEY, {});
     }
 
