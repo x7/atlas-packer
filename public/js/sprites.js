@@ -8,8 +8,10 @@ export function isImage(path) {
     return IMAGE_FILE.test(path) && !path.split('/').some((part) => part.startsWith('.'));
 }
 
+// **/ also matches no folder at all, so **/x.png catches a top level x.png too
 function globRule(glob) {
-    const body = glob.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*/g, '§').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]').replace(/§/g, '.*');
+    const body = glob.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*\//g, '\u0001').replace(/\*\*/g, '\u0002').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]')
+        .replace(/\u0001/g, '(?:.*/)?').replace(/\u0002/g, '.*');
 
     return new RegExp(`^${body}$`, 'i');
 }
