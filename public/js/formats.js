@@ -54,32 +54,31 @@ function atlasFiles(pages, settings) {
     });
 }
 
-function phaserSequences(pages, settings) {
-    if(settings.format !== 'phaser3' && pages.length > 1) {
-        return [];
-    }
+// the texture key each frame gets in phaserCode: one multiatlas, or one atlas per page as key0, key1...
+function textureKeys(pages, settings) {
+    const perPage = settings.format !== 'phaser3' && pages.length > 1;
 
-    return findSequences(allNames(pages));
+    return new Map(pages.flatMap((page, idx) => page.frames.flatMap((frame) => frame.names.map((name) => [name, perPage ? settings.name + idx : settings.name]))));
 }
 
 function animsName(settings) {
     return `${settings.name}_anims.json`;
 }
 
-function animsFile(sequences, settings) {
-    const key = settings.name;
+function animsFile(pages, sequences, settings) {
+    const keys = textureKeys(pages, settings);
     const anims = sequences.map((seq) => ({
-        key: animKey(seq, key), type: 'frame', frames: seq.names.map((frame) => ({ key, frame })), frameRate: settings.animFps || 12, repeat: -1,
+        key: animKey(seq, settings.name), type: 'frame', frames: seq.names.map((frame) => ({ key: keys.get(frame), frame })), frameRate: settings.animFps || 12, repeat: -1,
     }));
 
     return { name: animsName(settings), text: json({ anims }, settings) };
 }
 
 function phaserFiles(pages, settings) {
-    const sequences = phaserSequences(pages, settings);
+    const sequences = findSequences(allNames(pages));
     const files = atlasFiles(pages, settings);
 
-    return sequences.length ? [...files, animsFile(sequences, settings)] : files;
+    return sequences.length ? [...files, animsFile(pages, sequences, settings)] : files;
 }
 
 function phaserCode(pages, settings) {
@@ -94,10 +93,11 @@ function phaserCode(pages, settings) {
         lines.push(...pages.map((page, idx) => `this.load.atlas(${str(count > 1 ? key + idx : key)}, ${str('assets/' + imageName(settings, idx, count))}, ${str('assets/' + numbered(settings, idx, count, 'json'))});`));
     }
 
-    const sequences = phaserSequences(pages, settings);
+    const sequences = findSequences(allNames(pages));
     if(sequences.length) {
+        const first = textureKeys(pages, settings).get(sequences[0].names[0]);
         lines.push(`this.load.animation(${str(key + '_anims')}, ${str('assets/' + animsName(settings))});`, '',
-            '// create()', `this.add.sprite(400, 300, ${str(key)}).play(${str(animKey(sequences[0], key))});`);
+            '// create()', `this.add.sprite(400, 300, ${str(first)}).play(${str(animKey(sequences[0], key))});`);
     }
 
     return lines.join('\n');
