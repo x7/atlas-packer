@@ -93,8 +93,9 @@ async function walk(dir, prefix = '') {
 async function pruneSprites(dir, before, keep) {
     const spriteDir = path.join(dir, 'sprites');
     const wanted = new Set(keep);
-    const stale = before.filter((rel) => !wanted.has(rel));
-    await Promise.all(stale.map((rel) => fsp.rm(path.join(spriteDir, rel), { force: true })));
+    // project.json can be edited or copied in by hand, so never delete outside sprites/
+    const stale = before.filter((rel) => !wanted.has(rel)).map((rel) => inside(spriteDir, String(rel))).filter((file) => file && file !== spriteDir);
+    await Promise.all(stale.map((file) => fsp.rm(file, { force: true })));
     await removeEmptyDirs(spriteDir);
 }
 
