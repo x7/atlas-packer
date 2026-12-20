@@ -118,16 +118,22 @@ function pixiEntry({ pivot, scale9Borders, ...rest }) {
     return ret;
 }
 
+// pixi builds a sheet's animations from that sheet's own textures, so only animations with every frame on the page
+function pixiAnimations(page, sequences, settings) {
+    const here = new Set(page.frames.flatMap((frame) => frame.names));
+
+    return Object.fromEntries(sequences
+        .filter((seq) => seq.names.every((name) => here.has(name)))
+        .map((seq) => [animKey(seq, settings.name), seq.names]));
+}
+
 function pixiFiles(pages, settings) {
     const count = pages.length;
     const sequences = findSequences(allNames(pages));
 
     return pages.map((page, idx) => {
         const entries = pageEntries(page, settings).map(pixiEntry);
-        const here = new Set(entries.map((entry) => entry.filename));
-        const animations = Object.fromEntries(sequences
-            .filter((seq) => seq.names.every((name) => here.has(name)))
-            .map((seq) => [animKey(seq, settings.name), seq.names]));
+        const animations = pixiAnimations(page, sequences, settings);
         const meta = pageMeta(settings, page, idx, count);
         if(idx === 0 && count > 1) {
             meta.related_multi_packs = pages.slice(1).map((_, rest) => numbered(settings, rest + 1, count, 'json'));
@@ -146,8 +152,13 @@ function pixiCode(pages, settings) {
         `const sheet = await Assets.load(${str('assets/' + numbered(settings, 0, pages.length, 'json'))});`,
         `const sprite = new Sprite(sheet.textures[${str(first)}]);`,
     ];
-    if(sequences.length) {
-        lines.push(`const anim = new AnimatedSprite(sheet.animations[${str(animKey(sequences[0], settings.name))}]);`, 'anim.play();');
+    // Assets.load hands back page 0, the other pages are its linkedSheets in related_multi_packs order
+    const keys = sequences.map((seq) => animKey(seq, settings.name));
+    const listed = pages.map((page) => keys.find((key) => Object.hasOwn(pixiAnimations(page, sequences, settings), key)));
+    const idx = listed.findIndex((key) => key !== undefined);
+    if(idx >= 0) {
+        const from = idx ? `sheet.linkedSheets[${idx - 1}]` : 'sheet';
+        lines.push(`const anim = new AnimatedSprite(${from}.animations[${str(listed[idx])}]);`, 'anim.play();');
     }
 
     return lines.join('\n');
