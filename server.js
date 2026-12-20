@@ -89,12 +89,20 @@ async function walk(dir, prefix = '') {
     return nested.flat();
 }
 
+// file names as the disk lists them, macOS can hand back é as e plus an accent
+function diskName(rel) {
+    return String(rel).normalize('NFC');
+}
+
 // only files the user removed in the app, anything new on disk is left for the watcher to pick up
 async function pruneSprites(dir, before, keep) {
     const spriteDir = path.join(dir, 'sprites');
     const wanted = new Set(keep);
+    // the name has to be on disk as written: on Mac and Windows Hero.png also opens hero.png, so after a
+    // rename that only changes capitals the old name would delete the renamed file
+    const listed = new Set((await walk(spriteDir)).map(diskName));
     // project.json can be edited or copied in by hand, so never delete outside sprites/
-    const stale = before.filter((rel) => !wanted.has(rel)).map((rel) => inside(spriteDir, String(rel))).filter((file) => file && file !== spriteDir);
+    const stale = before.filter((rel) => !wanted.has(rel) && listed.has(diskName(rel))).map((rel) => inside(spriteDir, String(rel))).filter((file) => file && file !== spriteDir);
     await Promise.all(stale.map((file) => fsp.rm(file, { force: true })));
     await removeEmptyDirs(spriteDir);
 }
@@ -264,9 +272,10 @@ async function syncFolder(source, target) {
     const to = await imageStamps(target);
     const copies = [...from].filter(([rel, stamp]) => to.get(rel) !== stamp);
     const stale = [...to.keys()].filter((rel) => !from.has(rel));
-    await Promise.all(copies.map(([rel]) => copyStamped(path.join(source, rel), path.join(target, rel))));
+    // stale ones first: on Mac and Windows a rename that only changes capitals would copy over the old file and then delete it
     await Promise.all(stale.map((rel) => fsp.rm(path.join(target, rel), { force: true })));
     await removeEmptyDirs(target);
+    await Promise.all(copies.map(([rel]) => copyStamped(path.join(source, rel), path.join(target, rel))));
 }
 
 async function watchProject(request, response, dir) {
