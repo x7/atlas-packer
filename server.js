@@ -78,15 +78,37 @@ function projectDir(id) {
     return /^[a-z0-9-]+$/.test(id || '') ? path.join(PROJECTS_DIR, id) : null;
 }
 
-async function walk(dir, prefix = '') {
+async function walk(dir, prefix = '', links = null) {
     const entries = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
-    const nested = await Promise.all(entries.map((entry) => {
+    const nested = await Promise.all(entries.map(async (entry) => {
         const rel = prefix + entry.name;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+            return walk(full, rel + '/', links && { ...links, real: path.join(links.real, entry.name), seen: [...links.seen, path.join(links.real, entry.name)] });
+        }
 
-        return entry.isDirectory() ? walk(path.join(dir, entry.name), rel + '/') : [rel];
+        const real = links && entry.isSymbolicLink() ? await fsp.realpath(full).catch(() => null) : null;
+        const stat = real && await fsp.stat(real).catch(() => null);
+        if (!stat || !stat.isDirectory()) {
+            return [rel];
+        }
+
+        // a link back up the tree or into the project would never end
+        const loops = links.seen.includes(real) || links.avoid.some((item) => inside(real, item) || inside(item, real));
+
+        return loops ? [] : walk(full, rel + '/', { ...links, real, seen: [...links.seen, real] });
     }));
 
     return nested.flat();
+}
+
+// symlinked folders are followed in a linked folder, where shared art often comes from. never in sprites/,
+// where pruning would reach through the link and delete files outside the project
+async function walkLinked(dir, avoid) {
+    const real = await fsp.realpath(dir);
+    const projects = await Promise.all(avoid.map((item) => fsp.realpath(item).catch(() => path.resolve(item))));
+
+    return walk(dir, '', { real, seen: [real], avoid: projects });
 }
 
 // file names as the disk lists them, macOS can hand back é as e plus an accent
@@ -239,8 +261,8 @@ async function stampOf(file) {
     return `${Math.floor(stat.mtimeMs)}:${stat.size}`;
 }
 
-async function imageStamps(dir) {
-    const files = (await walk(dir)).filter((rel) => IMAGE_FILE.test(rel) && !rel.split('/').some((part) => part.startsWith('.')));
+async function imageStamps(dir, list = walk(dir)) {
+    const files = (await list).filter((rel) => IMAGE_FILE.test(rel) && !rel.split('/').some((part) => part.startsWith('.')));
     const stamps = await Promise.all(files.map((rel) => stampOf(path.join(dir, rel)).catch(() => null)));
 
     return new Map(files.map((rel, idx) => [rel, stamps[idx]]).filter(([, stamp]) => stamp));
@@ -268,7 +290,7 @@ async function syncFolder(source, target) {
         throw new Error('the linked folder and the project can\'t be inside each other');
     }
 
-    const from = await imageStamps(source);
+    const from = await imageStamps(source, walkLinked(source, [path.dirname(target)]));
     const to = await imageStamps(target);
     const copies = [...from].filter(([rel, stamp]) => to.get(rel) !== stamp);
     const stale = [...to.keys()].filter((rel) => !from.has(rel));
