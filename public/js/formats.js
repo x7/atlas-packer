@@ -158,7 +158,8 @@ function pixiCode(pages, settings) {
     const idx = listed.findIndex((key) => key !== undefined);
     if(idx >= 0) {
         const from = idx ? `sheet.linkedSheets[${idx - 1}]` : 'sheet';
-        lines.push(`const anim = new AnimatedSprite(${from}.animations[${str(listed[idx])}]);`, 'anim.play();');
+        // AnimatedSprite steps one frame per 60 fps tick unless told otherwise, so match the preview's frame rate
+        lines.push(`const anim = new AnimatedSprite(${from}.animations[${str(listed[idx])}]);`, `anim.animationSpeed = ${settings.animFps || 12} / 60;`, 'anim.play();');
     }
 
     return lines.join('\n');
