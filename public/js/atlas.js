@@ -265,11 +265,12 @@ export function sequenceName(seq) {
 export function findSequences(names) {
     const groups = new Map();
     for (const name of names) {
-        const match = name.match(/^(.*?)(\d+)[)\]]?(\.\w+)?$/);
+        // the frame number is the last run of digits, so hero2.walk_01 is frame 1 of hero2.walk
+        const match = name.match(/^(.*\D)?(\d+)[)\]]?(\.\w+)?$/);
         if (!match) {
             continue;
         }
-        const [, prefix, digits, suffix = ''] = match;
+        const [, prefix = '', digits, suffix = ''] = match;
         const key = `${prefix}|${suffix}`;
         const group = groups.get(key) || { prefix, suffix, digits: [], names: [] };
         group.digits.push(digits);
