@@ -1279,13 +1279,24 @@ function saveNow() {
     });
 }
 
+let openAsked = 0;
+let openRun = 0;
+
 async function openProject(id) {
+    const run = ++openAsked;
     await saveNow();
     const project = await loadProject(id);
     if (!project) {
         setStatus('That project folder is gone or unreadable', true);
         return;
     }
+
+    // a project picked after this one is already open or loading
+    if (run < openRun) {
+        return;
+    }
+
+    openRun = run;
     state.loading = true;
     state.project = { id: project.id, name: project.name, created: project.created, folder: project.folder };
     state.settings = { ...DEFAULTS, ...project.settings };
@@ -1296,6 +1307,11 @@ async function openProject(id) {
     renderProjectName();
     setStatus(`Opening ${project.name}…`);
     const loaded = await Promise.all(project.sprites.map((rel) => fetchSprite(id, rel).then((blob) => loadSprite(blob, rel)).catch(() => null)));
+    // another project was opened meanwhile, putting these sprites in it would replace the files it has on disk
+    if (run !== openRun) {
+        return;
+    }
+
     state.sprites = loaded.filter(Boolean);
     resetTracking();
     state.uploaded = new Map(state.sprites.map((sprite) => [sprite.path, sprite.id]));
@@ -1319,6 +1335,9 @@ function resetTracking() {
 
 async function newProject() {
     await saveNow();
+    // drops a project that's still loading
+    openRun = ++openAsked;
+    state.loading = false;
     state.project = null;
     state.sprites = [];
     resetTracking();
