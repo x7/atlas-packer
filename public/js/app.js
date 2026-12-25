@@ -227,6 +227,33 @@ function repack() {
     packTimer = setTimeout(runPack, 60);
 }
 
+let packing = null;
+
+function runPack() {
+    clearTimeout(packTimer);
+    packTimer = null;
+    packing = packNow();
+
+    return packing;
+}
+
+// exports wait here, or a setting changed right before the click would still go out with the old atlas
+async function finishPack() {
+    let last = null;
+    while(packTimer || packing !== last) {
+        last = packTimer ? runPack() : packing;
+        await last;
+    }
+
+    // the atlas on screen is still the previous project's
+    if(state.loading) {
+        setStatus(`Still opening ${state.project.name}, try again in a moment`, true);
+        return false;
+    }
+
+    return Boolean(state.result && state.result.pages.length);
+}
+
 let packer = null;
 let packId = 0;
 const waiting = new Map();
@@ -287,7 +314,7 @@ async function packRectsAsync(rects, settings) {
 
 let packRun = 0;
 
-async function runPack() {
+async function packNow() {
     const run = ++packRun;
     const started = performance.now();
     const settings = state.settings;
@@ -1183,18 +1210,30 @@ function doneStatus(text, skipped) {
 }
 
 async function downloadZip() {
+    if(!await finishPack()) {
+        return;
+    }
+
     const { files, skipped } = await outputFiles();
     save(zip(files), state.settings.name + '.zip');
     doneStatus(`Downloaded ${state.settings.name}.zip: ${files.map((file) => file.name).join(', ')}`, skipped);
 }
 
 async function downloadImage() {
+    if(!await finishPack()) {
+        return;
+    }
+
     const pages = state.result.pages;
     const bytes = await imageBytes(state.pageImages[state.page]);
     save(new Blob([bytes], { type: imageType(state.settings).mime }), imageName(state.settings, state.page, pages.length));
 }
 
-function downloadData() {
+async function downloadData() {
+    if(!await finishPack()) {
+        return;
+    }
+
     const files = dataFiles(state.result.pages, state.settings);
     // godot writes a file per sprite, nobody wants 200 downloads
     if(files.length > 3) {
@@ -1371,16 +1410,23 @@ async function reopenLast() {
 }
 
 async function publish() {
-    if (!state.result || !state.result.pages.length) {
+    if (!await finishPack()) {
         return;
     }
     await saveNow();
-    if (!state.project) {
+    const project = state.project;
+    if (!project || !await finishPack()) {
         return;
     }
     setStatus('Publishing…');
     const { files, skipped } = await outputFiles();
-    const { id, folder } = state.project;
+    // these files belong to the project that was open when they were made
+    if (state.project !== project) {
+        setStatus(`Didn't publish ${project.name}, another project was opened`, true);
+        return;
+    }
+
+    const { id, folder } = project;
     await serial(async () => {
         await clearOutput(id);
         await Promise.all(files.map((file) => putFile(id, 'output', file.name, file.data)));
