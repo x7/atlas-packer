@@ -78,8 +78,23 @@ function projectDir(id) {
     return /^[a-z0-9-]+$/.test(id || '') ? path.join(PROJECTS_DIR, id) : null;
 }
 
+function hidden(rel) {
+    return rel.split('/').some((part) => part.startsWith('.'));
+}
+
+// can't be read right now, which isn't the same as gone or a link that only points at itself
+function unreadable(error) {
+    return error.code !== 'ENOENT' && error.code !== 'ELOOP';
+}
+
 async function walk(dir, prefix = '', links = null) {
-    const entries = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
+    const entries = await fsp.readdir(dir, { withFileTypes: true }).catch((error) => {
+        if (links && (!prefix || unreadable(error)) && !hidden(prefix)) {
+            links.unread.push(prefix);
+        }
+
+        return [];
+    });
     const nested = await Promise.all(entries.map(async (entry) => {
         const rel = prefix + entry.name;
         const full = path.join(dir, entry.name);
@@ -87,7 +102,13 @@ async function walk(dir, prefix = '', links = null) {
             return walk(full, rel + '/', links && { ...links, real: path.join(links.real, entry.name), seen: [...links.seen, path.join(links.real, entry.name)] });
         }
 
-        const real = links && entry.isSymbolicLink() ? await fsp.realpath(full).catch(() => null) : null;
+        const real = links && entry.isSymbolicLink() ? await fsp.realpath(full).catch((error) => {
+            if (unreadable(error) && !hidden(rel)) {
+                links.unread.push(rel + '/');
+            }
+
+            return null;
+        }) : null;
         const stat = real && await fsp.stat(real).catch(() => null);
         if (!stat || !stat.isDirectory()) {
             return [rel];
@@ -104,11 +125,12 @@ async function walk(dir, prefix = '', links = null) {
 
 // symlinked folders are followed in a linked folder, where shared art often comes from. never in sprites/,
 // where pruning would reach through the link and delete files outside the project
-async function walkLinked(dir, avoid) {
+// whatever can't be read ends up in unread
+async function walkLinked(dir, avoid, unread) {
     const real = await fsp.realpath(dir);
     const projects = await Promise.all(avoid.map((item) => fsp.realpath(item).catch(() => path.resolve(item))));
 
-    return walk(dir, '', { real, seen: [real], avoid: projects });
+    return walk(dir, '', { real, seen: [real], avoid: projects, unread });
 }
 
 // file names as the disk lists them, macOS can hand back é as e plus an accent
@@ -261,9 +283,15 @@ async function stampOf(file) {
     return `${Math.floor(stat.mtimeMs)}:${stat.size}`;
 }
 
-async function imageStamps(dir, list = walk(dir)) {
-    const files = (await list).filter((rel) => IMAGE_FILE.test(rel) && !rel.split('/').some((part) => part.startsWith('.')));
-    const stamps = await Promise.all(files.map((rel) => stampOf(path.join(dir, rel)).catch(() => null)));
+async function imageStamps(dir, list = walk(dir), unread = []) {
+    const files = (await list).filter((rel) => IMAGE_FILE.test(rel) && !hidden(rel));
+    const stamps = await Promise.all(files.map((rel) => stampOf(path.join(dir, rel)).catch((error) => {
+        if (unreadable(error)) {
+            unread.push(rel);
+        }
+
+        return null;
+    })));
 
     return new Map(files.map((rel, idx) => [rel, stamps[idx]]).filter(([, stamp]) => stamp));
 }
@@ -279,7 +307,8 @@ async function copyStamped(from, to) {
     await fsp.utimes(to, stat.atime, stat.mtime);
 }
 
-// mirror a linked folder into sprites/, the linked folder always wins
+// mirror a linked folder into sprites/, the linked folder always wins. what can't be read there (no permission,
+// a network drive that dropped out) keeps the sprites it had, they might be the only copies left
 async function syncFolder(source, target) {
     const stat = await fsp.stat(source).catch(() => null);
     if (!stat || !stat.isDirectory()) {
@@ -290,14 +319,23 @@ async function syncFolder(source, target) {
         throw new Error('the linked folder and the project can\'t be inside each other');
     }
 
-    const from = await imageStamps(source, walkLinked(source, [path.dirname(target)]));
+    const unread = [];
+    const from = await imageStamps(source, walkLinked(source, [path.dirname(target)], unread), unread);
+    if (unread.includes('')) {
+        throw new Error(`can't read the folder ${source}`);
+    }
+
     const to = await imageStamps(target);
     const copies = [...from].filter(([rel, stamp]) => to.get(rel) !== stamp);
-    const stale = [...to.keys()].filter((rel) => !from.has(rel));
+    const stale = [...to.keys()].filter((rel) => !from.has(rel) && !unread.some((item) => rel.startsWith(item)));
     // stale ones first: on Mac and Windows a rename that only changes capitals would copy over the old file and then delete it
     await Promise.all(stale.map((rel) => fsp.rm(path.join(target, rel), { force: true })));
     await removeEmptyDirs(target);
     await Promise.all(copies.map(([rel]) => copyStamped(path.join(source, rel), path.join(target, rel))));
+    if (unread.length) {
+        const more = unread.length > 1 ? ` and ${unread.length - 1} more` : '';
+        throw new Error(`can't read ${unread[0].replace(/\/$/, '')}${more}, kept the sprites from before`);
+    }
 }
 
 async function watchProject(request, response, dir) {
