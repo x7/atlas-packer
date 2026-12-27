@@ -61,6 +61,8 @@ To use a different port, run `node server.js --port 3000` instead.
 
 Drag some images or a whole folder onto the window, or use the Add images and Add folder buttons. The atlas packs straight away and updates live whenever you change a setting. You can also paste images with Ctrl+V, like a screenshot or an image copied from an editor; a pasted image whose name is already taken gets a number added (image_2.png). PNG, JPEG, GIF, WebP, BMP and AVIF files all work. Hidden files and folders (starting with a dot) are skipped.
 
+A folder you add by itself goes in without its own name, so `hero/run_01.png` becomes `run_01`. If you then add another folder that has the same file names, that one keeps its name (`enemy/run_01`) so nothing gets replaced. Adding a folder with the same name again updates its sprites.
+
 Hover a sprite on the page to see where it sits, its trimmed size and its offset. Click it to find it in the list on the left, and double-click a sprite in the list to copy its frame name for your code. Typing in the filter box highlights the matching sprites on the page too, and the Remove button next to it drops all of them at once. The list can be sorted by name or with the biggest sprites first. The up and down arrow keys step through the sprite list. Press Delete or Backspace to remove the selected sprite, the next one gets selected so you can keep going. The plus and minus keys zoom, Ctrl+wheel zooms in on the spot under the mouse, Space+drag or the middle mouse button pans, Page Up and Page Down switch between pages, 0 fits the page to the window, F zooms in on the selected sprite and T switches between dark and light mode.
 
 When you're happy with it, click Export .zip to download the atlas, or Publish to write it into the project folder.

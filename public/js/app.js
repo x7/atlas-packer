@@ -22,7 +22,7 @@ const DEFAULTS = {
 const $ = (selector) => document.querySelector(selector);
 
 function withoutProject(settings) {
-    return { ...settings, source: '', spriteSettings: {} };
+    return { ...settings, source: '', spriteSettings: {}, origins: undefined };
 }
 
 function h(tag, attrs = {}, ...children) {
@@ -102,15 +102,65 @@ function withoutRoot(path) {
     return parts.length > 1 ? parts.slice(1).join('/') : path;
 }
 
-async function addFiles(entries) {
+function freeFolder(folder) {
+    const base = folder.replace(/^\.+/, '') || 'folder';
+    const taken = (name) => state.sprites.some((sprite) => sprite.path.toLowerCase().startsWith(name.toLowerCase() + '/'));
+    let idx = 1;
+    let name = base;
+    while(taken(name)) {
+        idx++;
+        name = `${base}_${idx}`;
+    }
+
+    return name + '/';
+}
+
+// a folder added by itself goes in without its name, unless that would replace sprites from another folder.
+// adding the same folder again updates its sprites wherever they went the first time.
+// the browser never says where a folder is, only its name, so that's what tells two folders apart
+function placeFolder(sprites, folder) {
+    const origins = state.settings.origins || {};
+    const placed = new Map(state.sprites.filter(({ path }) => origins[path]).map(({ path }) => [origins[path], path]));
+    const fromHere = (path) => Boolean(origins[path]) && origins[path].startsWith(folder + '/');
+    const others = new Map(state.sprites.filter(({ path }) => !fromHere(path)).map(({ path }) => [path.toLowerCase(), path]));
+    const fresh = sprites.filter(({ path }) => !placed.has(`${folder}/${path}`));
+    const clashes = fresh.map(({ path }) => others.get(path.toLowerCase())).filter(Boolean);
+    const before = [...placed].map(([from, path]) => from.startsWith(folder + '/') ? path.slice(0, -(from.length - folder.length - 1)) : '').find(Boolean);
+    // projects from before folders were remembered, and images added one by one
+    const unknown = !before && clashes.length > 0 && clashes.every((path) => !origins[path]);
+    const replace = unknown && confirm(`${clashes.length} image${clashes.length === 1 ? '' : 's'} in "${folder}" would replace sprites with the same file name. Replace them? Cancel keeps both, the new ones go in as ${freeFolder(folder)}…`);
+    const prefix = before || (clashes.length && !replace ? freeFolder(folder) : '');
+
+    for(const sprite of sprites) {
+        sprite.path = placed.get(`${folder}/${sprite.path}`) || prefix + sprite.path;
+    }
+}
+
+function rememberOrigins(added) {
+    const paths = new Set([...state.sprites.map((sprite) => sprite.path), ...state.unreadable]);
+    const kept = Object.entries(state.settings.origins || {}).filter(([path]) => paths.has(path));
+    state.settings = { ...state.settings, origins: { ...Object.fromEntries(kept), ...added } };
+}
+
+// folder is set when it's the only thing being added, its name isn't part of the paths then
+async function addFiles(entries, folder = '') {
     const images = entries.filter(({ path }) => isImage(path));
     const skipped = entries.length - images.length;
     setStatus(`Loading ${images.length} image${images.length === 1 ? '' : 's'}…`);
     const loaded = await Promise.all(images.map(({ file, path }) => loadSprite(file, path).catch(() => null)));
     const good = loaded.filter(Boolean);
+    const from = good.map((sprite) => folder ? `${folder}/${sprite.path}` : sprite.path);
+    if(folder && !state.loading) {
+        placeFolder(good, folder);
+    }
+
     const paths = new Set(good.map((sprite) => sprite.path));
     state.sprites = [...state.sprites.filter((sprite) => !paths.has(sprite.path)), ...good];
     state.sprites.sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
+    if(!state.loading) {
+        rememberOrigins(Object.fromEntries(good.map((sprite, idx) => [sprite.path, from[idx]]).filter(([, origin]) => origin.includes('/'))));
+    }
+
     state.fitted = false;
     repack();
     const broken = loaded.length - good.length;
@@ -121,8 +171,9 @@ async function addFiles(entries) {
 
 function fromInput(input, folder) {
     const entries = [...input.files].map((file) => ({ file, path: folder ? withoutRoot(file.webkitRelativePath) : file.name }));
+    const root = folder && input.files.length ? input.files[0].webkitRelativePath.split('/')[0] : '';
     input.value = '';
-    addFiles(entries);
+    addFiles(entries, root);
 }
 
 function freePath(name, taken) {
@@ -168,7 +219,7 @@ async function fromDrop(event) {
     }
     const nested = await Promise.all(items.map((entry) => readEntry(entry)));
     const single = items.length === 1 && items[0].isDirectory;
-    addFiles(nested.flat().map(({ file, path }) => ({ file, path: single ? withoutRoot(path) : path })));
+    addFiles(nested.flat().map(({ file, path }) => ({ file, path: single ? withoutRoot(path) : path })), single ? items[0].name : '');
 }
 
 function forget(sprites) {
@@ -858,7 +909,7 @@ function resetSettings() {
         return;
     }
 
-    state.settings = { ...DEFAULTS, name: state.settings.name, source: state.settings.source, spriteSettings: state.settings.spriteSettings };
+    state.settings = { ...DEFAULTS, name: state.settings.name, source: state.settings.source, spriteSettings: state.settings.spriteSettings, origins: state.settings.origins };
     store.set(SETTINGS_KEY, state.settings);
     renderSettings();
     repack();
