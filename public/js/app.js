@@ -1341,7 +1341,8 @@ async function uploadSprites(id) {
 }
 
 async function writeProject() {
-    if (state.loading || state.offline || (!state.project && !state.sprites.length)) {
+    // a linked folder is synced through the project, so linking one makes the project before there are any sprites
+    if (state.loading || state.offline || (!state.project && !state.sprites.length && !state.settings.source)) {
         return;
     }
     if (!state.project) {
@@ -1492,7 +1493,7 @@ function tryPublish() {
 function renderProjectName() {
     $('#project-name').textContent = state.project ? state.project.name : 'Untitled';
     $('#project-name').classList.toggle('unsaved', !state.project);
-    $('#project-name').title = state.project ? `Rename (saved in ${state.project.folder})` : 'Saved automatically once you add sprites';
+    $('#project-name').title = state.project ? `Rename (saved in ${state.project.folder})` : 'Saved automatically once you add sprites or link a folder';
 }
 
 function restoreName(id, name) {
@@ -1566,6 +1567,8 @@ async function removeProject(project) {
     if (state.project && state.project.id === project.id) {
         state.project = null;
         state.sprites = [];
+        // still linked, it would be saved again as a new project
+        state.settings = withoutProject(state.settings);
         await newProject();
         showProjects();
         return;
@@ -1616,7 +1619,7 @@ async function fetchList() {
 
 async function renderProjects() {
     const { folder, projects, offline } = await fetchList();
-    const empty = offline ? 'Projects need the local server: run npm start in the Atlas Packer folder.' : 'No projects yet. One gets saved as soon as you add sprites.';
+    const empty = offline ? 'Projects need the local server: run npm start in the Atlas Packer folder.' : 'No projects yet. One gets saved as soon as you add sprites or link a folder.';
     $('#project-list').replaceChildren(...(projects.length ? projects.map(projectRow) : [h('p', { class: 'list-empty' }, empty)]));
     $('#projects-folder').textContent = folder || '(no server)';
 }

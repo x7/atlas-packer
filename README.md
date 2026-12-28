@@ -69,7 +69,7 @@ When you're happy with it, click Export .zip to download the atlas, or Publish t
 
 ## Projects
 
-Your work saves by itself as soon as you add a sprite, and the last project opens again next time. Projects live in a `projects` folder inside wherever you started the server, one folder per project:
+Your work saves by itself as soon as you add a sprite or link a folder, and the last project opens again next time. Projects live in a `projects` folder inside wherever you started the server, one folder per project:
 
 ```
 projects/heroes/
