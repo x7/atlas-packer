@@ -1332,11 +1332,12 @@ function summary() {
 }
 
 async function uploadSprites(id) {
-    const pending = state.sprites.filter((sprite) => state.uploaded.get(sprite.path) !== sprite.id);
+    const { uploaded, stamps } = state;
+    const pending = state.sprites.filter((sprite) => uploaded.get(sprite.path) !== sprite.id);
     await Promise.all(pending.map(async (sprite) => {
         const res = await putFile(id, 'sprites', sprite.path, sprite.blob);
-        state.uploaded.set(sprite.path, sprite.id);
-        state.stamps.set(sprite.path, res.stamp);
+        uploaded.set(sprite.path, sprite.id);
+        stamps.set(sprite.path, res.stamp);
     }));
 }
 
@@ -1353,9 +1354,11 @@ async function writeProject() {
     }
     const { id, name, created } = state.project;
     const removed = [...state.removed];
-    await uploadSprites(id);
     const sprites = [...new Set([...state.sprites.map((sprite) => sprite.path), ...state.unreadable])];
-    await saveProject(id, { name, created, settings: state.settings, summary: summary(), sprites, thumb: thumbnail() });
+    // all taken before the upload, another project can be on screen by the time that's done
+    const meta = { name, created, settings: state.settings, summary: summary(), sprites, thumb: thumbnail() };
+    await uploadSprites(id);
+    await saveProject(id, meta);
     // the server has deleted those files now, so the watcher can stop ignoring the paths
     removed.forEach((rel) => state.removed.delete(rel));
     store.set(LAST_KEY, { id });
@@ -1478,12 +1481,13 @@ async function publish() {
         return;
     }
 
-    const { id, folder } = project;
     await serial(async () => {
+        // read here, a rename ahead in the queue moves the folder
+        const { id } = project;
         await clearOutput(id);
         await Promise.all(files.map((file) => putFile(id, 'output', file.name, file.data)));
     });
-    doneStatus(`Published ${files.length} files to ${folder}/output`, skipped);
+    doneStatus(`Published ${files.length} files to ${project.folder}/output`, skipped);
 }
 
 function tryPublish() {
@@ -1496,27 +1500,24 @@ function renderProjectName() {
     $('#project-name').title = state.project ? `Rename (saved in ${state.project.folder})` : 'Saved automatically once you add sprites or link a folder';
 }
 
-function restoreName(id, name) {
-    if(state.project && state.project.id === id) {
-        state.project.name = name;
-        renderProjectName();
-    }
-}
-
 async function applyName(name) {
-    const { id } = state.project;
-    const before = state.project.name;
-    state.project.name = name;
+    const project = state.project;
+    const before = project.name;
+    project.name = name;
     renderProjectName();
-    const moved = await serial(() => renameProject(id, name)).catch((error) => {
-        restoreName(id, before);
+    // the new folder has to be set before the next task in the queue starts, a save would bring the old one back
+    await serial(async () => {
+        const moved = await renameProject(project.id, name);
+        project.id = moved.id;
+        project.folder = moved.folder;
+    }).catch((error) => {
+        // unless it was renamed again meanwhile
+        if(project.name === name) {
+            project.name = before;
+        }
+
         throw error;
-    });
-    if (state.project && state.project.id === id) {
-        state.project.id = moved.id;
-        state.project.folder = moved.folder;
-        renderProjectName();
-    }
+    }).finally(renderProjectName);
     await saveNow();
 }
 
