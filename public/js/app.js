@@ -196,19 +196,70 @@ function rememberOrigins(added) {
     state.settings = { ...state.settings, origins: { ...Object.fromEntries(kept), ...added } };
 }
 
-// adds one folder's sprites, or some loose images when there's no folder
-function putSprites(sprites, { folder = '', home = '' }) {
-    const files = sprites.map((sprite) => sprite.path);
-    const key = folder && !state.loading ? placeFolder(sprites, folder, home) : folder;
-    const paths = new Set(sprites.map((sprite) => sprite.path));
-    state.sprites = [...state.sprites.filter((sprite) => !paths.has(sprite.path)), ...sprites];
-    if(!state.loading) {
-        rememberOrigins(key ? Object.fromEntries(sprites.map((sprite, idx) => [sprite.path, `${key}/${files[idx]}`])) : {});
-    }
+// projects being opened or started, the last one is where the page ends up
+const switches = new Set();
+// images still being read
+const adding = new Set();
+// the project the last finished switch went to, '' for a new one
+let opened = '';
+
+function addsDone() {
+    return Promise.allSettled([...adding]);
 }
 
-// each group is one folder, or images that aren't in one. paths don't have the folder's own name in them
+// images already being read belong to the project that's on screen now, so they go in before it's left
+function switchTo(target, run) {
+    const done = addsDone().then(run).finally(() => switches.delete(target));
+    target.done = done;
+    switches.add(target);
+
+    return done;
+}
+
+// images added while a project is opening wait for it, its own sprites replace everything on screen when it's done.
+// false when some other project ended up open
+async function projectReady() {
+    const target = [...switches].pop();
+    if(!target) {
+        return true;
+    }
+
+    setStatus('Adding those images as soon as the project is open…');
+    while(switches.size) {
+        await Promise.allSettled([...switches].map(({ done }) => done));
+    }
+
+    return target.id === opened;
+}
+
+// adds one folder's sprites, or some loose images when there's no folder
+function putSprites(sprites, { folder = '', home = '', pasted = false }) {
+    if(pasted) {
+        renamePasted(sprites);
+    }
+
+    const files = sprites.map((sprite) => sprite.path);
+    const key = folder ? placeFolder(sprites, folder, home) : '';
+    const paths = new Set(sprites.map((sprite) => sprite.path));
+    state.sprites = [...state.sprites.filter((sprite) => !paths.has(sprite.path)), ...sprites];
+    rememberOrigins(key ? Object.fromEntries(sprites.map((sprite, idx) => [sprite.path, `${key}/${files[idx]}`])) : {});
+}
+
+// each group is one folder, or images that aren't in one. paths don't have the folder's own name in them.
+// takes a promise too, for a drop that's still being read
 async function addGroups(groups) {
+    if(switches.size && !await projectReady()) {
+        setStatus('Didn\'t add those images, the project they were for isn\'t open. Add them again', true);
+        return;
+    }
+
+    const task = readGroups(groups);
+    adding.add(task);
+    await task.finally(() => adding.delete(task));
+}
+
+async function readGroups(from) {
+    const groups = await from;
     const entries = groups.flatMap((group) => group.entries.map((entry) => ({ ...entry, group })));
     const images = entries.filter(({ path, group }) => isImage((group.home || '') + path));
     const skipped = entries.length - images.length;
@@ -254,6 +305,15 @@ function freePath(name, taken) {
     return path;
 }
 
+// everything pasted tends to be called image.png
+function renamePasted(sprites) {
+    const taken = new Set(state.sprites.map((sprite) => sprite.path));
+    for(const sprite of sprites) {
+        sprite.path = freePath(sprite.path, taken);
+        taken.add(sprite.path);
+    }
+}
+
 function fromPaste(event) {
     if(/^(INPUT|SELECT|TEXTAREA)$/.test(event.target.tagName) || $('#projects').open) {
         return;
@@ -265,26 +325,24 @@ function fromPaste(event) {
     }
 
     event.preventDefault();
-    const taken = new Set(state.sprites.map((sprite) => sprite.path));
-    const entries = files.map((file) => {
-        const path = freePath(isImage(file.name) ? file.name : 'pasted.png', taken);
-        taken.add(path);
-
-        return { file, path };
-    });
-    addFiles(entries);
+    addGroups([{ entries: files.map((file) => ({ file, path: isImage(file.name) ? file.name : 'pasted.png' })), pasted: true }]);
 }
 
-async function fromDrop(event) {
+async function readDrop(items) {
+    const nested = await Promise.all(items.map((entry) => readEntry(entry)));
+
+    return items.map((item, idx) => item.isDirectory
+        ? { entries: nested[idx].map(({ file, path }) => ({ file, path: withoutRoot(path) })), folder: item.name, home: items.length > 1 ? item.name + '/' : '' }
+        : { entries: nested[idx] });
+}
+
+function fromDrop(event) {
     const items = [...event.dataTransfer.items].map((item) => item.webkitGetAsEntry && item.webkitGetAsEntry()).filter(Boolean);
     if (!items.length) {
         addFiles([...event.dataTransfer.files].map((file) => ({ file, path: file.name })));
         return;
     }
-    const nested = await Promise.all(items.map((entry) => readEntry(entry)));
-    addGroups(items.map((item, idx) => item.isDirectory
-        ? { entries: nested[idx].map(({ file, path }) => ({ file, path: withoutRoot(path) })), folder: item.name, home: items.length > 1 ? item.name + '/' : '' }
-        : { entries: nested[idx] }));
+    addGroups(readDrop(items));
 }
 
 function forget(sprites) {
@@ -1441,7 +1499,11 @@ function saveNow() {
 let openAsked = 0;
 let openRun = 0;
 
-async function openProject(id) {
+function openProject(id) {
+    return switchTo({ id }, () => showProject(id));
+}
+
+async function showProject(id) {
     const run = ++openAsked;
     await saveNow();
     const project = await loadProject(id);
@@ -1477,6 +1539,7 @@ async function openProject(id) {
     state.unreadable = new Set(project.sprites.filter((rel, idx) => !loaded[idx]));
     state.sourceError = '';
     state.loading = false;
+    opened = id;
     store.set(LAST_KEY, { id });
     await runPack();
     const missing = project.sprites.length - state.sprites.length;
@@ -1492,11 +1555,16 @@ function resetTracking() {
     state.broken = new Map();
 }
 
-async function newProject() {
+function newProject() {
+    return switchTo({ id: '' }, startProject);
+}
+
+async function startProject() {
     await saveNow();
     // drops a project that's still loading
     openRun = ++openAsked;
     state.loading = false;
+    opened = '';
     state.project = null;
     state.sprites = [];
     resetTracking();
@@ -1513,8 +1581,14 @@ async function newProject() {
     renderRecent();
 }
 
-async function reopenLast() {
-    const last = store.get(LAST_KEY, {}).id;
+function reopenLast() {
+    const target = { id: store.get(LAST_KEY, {}).id || '' };
+
+    return switchTo(target, () => findLast(target));
+}
+
+async function findLast(target) {
+    const last = target.id;
     const list = await fetchList();
     state.offline = Boolean(list.offline);
     const found = list.projects.some((project) => project.id === last);
@@ -1524,6 +1598,8 @@ async function reopenLast() {
 
     if(found) {
         await openProject(last);
+    } else {
+        target.id = '';
     }
 
     renderRecent();
@@ -1629,6 +1705,7 @@ async function removeProject(project) {
     if (!confirm(`Delete "${project.name}" and its folder (projects/${project.id})? This can't be undone.`)) {
         return;
     }
+    await addsDone();
     await serial(() => deleteProject(project.id));
     if (state.project && state.project.id === project.id) {
         state.project = null;
