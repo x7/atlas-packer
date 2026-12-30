@@ -1,5 +1,5 @@
 import { HEURISTICS } from './pack.js';
-import { isImage, loadSprite, frameName, ignoreTest } from './sprites.js';
+import { isImage, loadSprite, frameName, ignoreTest, sameImage } from './sprites.js';
 import { collect, prepareFor, sourceBox, pivotOf, assemble, packRects, renderPage, imageName, imageType, findSequences, sequenceName, spriteSettingsOf, canRotate, placedSize, IMAGE_TYPES, PIVOTS } from './atlas.js';
 import { FORMATS, dataFiles, loaderCode, codeTitle } from './formats.js';
 import { zip } from './zip.js';
@@ -115,25 +115,79 @@ function freeFolder(folder) {
     return name + '/';
 }
 
+// sprites that came from folders with this name, one map of file -> path for each folder.
+// origins look like run/run_01.png, or run//2/run_01.png for a second folder that's also called run
+function foldersNamed(folder) {
+    const origins = state.settings.origins || {};
+    const ret = new Map();
+    for(const sprite of state.sprites) {
+        const [, key, file] = /^([^/]+(?:\/\/\d+)?)\/(.+)$/.exec(origins[sprite.path] || '') || [];
+        if(key && key.split('//')[0] === folder) {
+            ret.set(key, (ret.get(key) || new Map()).set(file, sprite));
+        }
+    }
+
+    return ret;
+}
+
+function newFolderKey(folder) {
+    const used = foldersNamed(folder);
+    let idx = 1;
+    let key = folder;
+    while(used.has(key)) {
+        idx++;
+        key = `${folder}//${idx}`;
+    }
+
+    return key;
+}
+
+// the browser never says where a folder is, only its name, so two folders with the same name are told apart by
+// their images. most of them being the same as last time means it's the same folder, otherwise it has to ask
+function sameFolder(sprites, folder) {
+    const found = [...foldersNamed(folder)].map(([key, files]) => {
+        const shared = sprites.filter(({ path }) => files.has(path));
+        const changed = shared.filter((sprite) => !sameImage(sprite, files.get(sprite.path)));
+
+        return { key, files, shared: shared.length, changed };
+    }).sort((a, b) => (b.shared - b.changed.length) - (a.shared - a.changed.length));
+    const overlap = found.filter(({ shared }) => shared);
+    if(!overlap.length) {
+        return found[0];
+    }
+
+    return overlap.find(({ shared, changed }) => changed.length * 2 <= shared) || overlap.find(({ files, changed }) => {
+        const [first] = changed.map(({ path }) => files.get(path).path).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+        const more = changed.length > 1 ? ` and ${changed.length - 1} more` : '';
+
+        return confirm(`Is this the same "${folder}" folder you added before? Its images look different now. OK replaces ${first}${more}. Cancel if it's another folder with the same name, that keeps both.`);
+    });
+}
+
 // a folder added by itself goes in without its name, unless that would replace sprites from another folder.
 // adding the same folder again updates its sprites wherever they went the first time.
-// the browser never says where a folder is, only its name, so that's what tells two folders apart
-function placeFolder(sprites, folder) {
+// home is where its sprites go when nothing is in the way. returns the name its sprites are remembered by
+function placeFolder(sprites, folder, home) {
     const origins = state.settings.origins || {};
-    const placed = new Map(state.sprites.filter(({ path }) => origins[path]).map(({ path }) => [origins[path], path]));
-    const fromHere = (path) => Boolean(origins[path]) && origins[path].startsWith(folder + '/');
-    const others = new Map(state.sprites.filter(({ path }) => !fromHere(path)).map(({ path }) => [path.toLowerCase(), path]));
-    const fresh = sprites.filter(({ path }) => !placed.has(`${folder}/${path}`));
-    const clashes = fresh.map(({ path }) => others.get(path.toLowerCase())).filter(Boolean);
-    const before = [...placed].map(([from, path]) => from.startsWith(folder + '/') ? path.slice(0, -(from.length - folder.length - 1)) : '').find(Boolean);
+    const same = sameFolder(sprites, folder);
+    const another = !same && foldersNamed(folder).size > 0;
+    const placed = same ? same.files : new Map();
+    const mine = new Set([...placed.values()].map(({ path }) => path));
+    const others = new Map(state.sprites.filter(({ path }) => !mine.has(path)).map(({ path }) => [path.toLowerCase(), path]));
+    const start = same ? '' : home;
+    const clashes = sprites.filter(({ path }) => !placed.has(path)).map(({ path }) => others.get((start + path).toLowerCase())).filter(Boolean);
+    const before = [...placed].map(([file, { path }]) => path.slice(0, path.length - file.length)).find(Boolean);
     // projects from before folders were remembered, and images added one by one
-    const unknown = !before && clashes.length > 0 && clashes.every((path) => !origins[path]);
+    const unknown = !before && !another && clashes.length > 0 && clashes.every((path) => !origins[path]);
     const replace = unknown && confirm(`${clashes.length} image${clashes.length === 1 ? '' : 's'} in "${folder}" would replace sprites with the same file name. Replace them? Cancel keeps both, the new ones go in as ${freeFolder(folder)}…`);
-    const prefix = before || (clashes.length && !replace ? freeFolder(folder) : '');
+    const prefix = before || (another || (clashes.length && !replace) ? freeFolder(folder) : start);
+    const key = same ? same.key : newFolderKey(folder);
 
     for(const sprite of sprites) {
-        sprite.path = placed.get(`${folder}/${sprite.path}`) || prefix + sprite.path;
+        sprite.path = placed.has(sprite.path) ? placed.get(sprite.path).path : prefix + sprite.path;
     }
+
+    return key;
 }
 
 function rememberOrigins(added) {
@@ -142,31 +196,41 @@ function rememberOrigins(added) {
     state.settings = { ...state.settings, origins: { ...Object.fromEntries(kept), ...added } };
 }
 
-// folder is set when it's the only thing being added, its name isn't part of the paths then
-async function addFiles(entries, folder = '') {
-    const images = entries.filter(({ path }) => isImage(path));
+// adds one folder's sprites, or some loose images when there's no folder
+function putSprites(sprites, { folder = '', home = '' }) {
+    const files = sprites.map((sprite) => sprite.path);
+    const key = folder && !state.loading ? placeFolder(sprites, folder, home) : folder;
+    const paths = new Set(sprites.map((sprite) => sprite.path));
+    state.sprites = [...state.sprites.filter((sprite) => !paths.has(sprite.path)), ...sprites];
+    if(!state.loading) {
+        rememberOrigins(key ? Object.fromEntries(sprites.map((sprite, idx) => [sprite.path, `${key}/${files[idx]}`])) : {});
+    }
+}
+
+// each group is one folder, or images that aren't in one. paths don't have the folder's own name in them
+async function addGroups(groups) {
+    const entries = groups.flatMap((group) => group.entries.map((entry) => ({ ...entry, group })));
+    const images = entries.filter(({ path, group }) => isImage((group.home || '') + path));
     const skipped = entries.length - images.length;
     setStatus(`Loading ${images.length} image${images.length === 1 ? '' : 's'}…`);
     const loaded = await Promise.all(images.map(({ file, path }) => loadSprite(file, path).catch(() => null)));
     const good = loaded.filter(Boolean);
-    const from = good.map((sprite) => folder ? `${folder}/${sprite.path}` : sprite.path);
-    if(folder && !state.loading) {
-        placeFolder(good, folder);
+    for(const group of groups) {
+        putSprites(loaded.filter((sprite, idx) => sprite && images[idx].group === group), group);
     }
 
-    const paths = new Set(good.map((sprite) => sprite.path));
-    state.sprites = [...state.sprites.filter((sprite) => !paths.has(sprite.path)), ...good];
     state.sprites.sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
-    if(!state.loading) {
-        rememberOrigins(Object.fromEntries(good.map((sprite, idx) => [sprite.path, from[idx]]).filter(([, origin]) => origin.includes('/'))));
-    }
-
     state.fitted = false;
     repack();
     const broken = loaded.length - good.length;
     if (skipped || broken) {
         setStatus(`Added ${good.length}. Skipped ${skipped + broken} file(s) that aren't images or couldn't be read.`);
     }
+}
+
+// folder is set when it's the only thing being added
+function addFiles(entries, folder = '') {
+    return addGroups([{ entries, folder }]);
 }
 
 function fromInput(input, folder) {
@@ -218,8 +282,9 @@ async function fromDrop(event) {
         return;
     }
     const nested = await Promise.all(items.map((entry) => readEntry(entry)));
-    const single = items.length === 1 && items[0].isDirectory;
-    addFiles(nested.flat().map(({ file, path }) => ({ file, path: single ? withoutRoot(path) : path })), single ? items[0].name : '');
+    addGroups(items.map((item, idx) => item.isDirectory
+        ? { entries: nested[idx].map(({ file, path }) => ({ file, path: withoutRoot(path) })), folder: item.name, home: items.length > 1 ? item.name + '/' : '' }
+        : { entries: nested[idx] }));
 }
 
 function forget(sprites) {

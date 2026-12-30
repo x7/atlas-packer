@@ -87,6 +87,10 @@ function sameBytes(a, aFrom, b, bFrom, len) {
     return true;
 }
 
+export function sameImage(a, b) {
+    return a.width === b.width && a.height === b.height && sameBytes(a.image.data, 0, b.image.data, 0, a.image.data.length);
+}
+
 // the hash is only 32 bits, so two sprites that share one still get compared pixel by pixel
 export function samePixels(a, b) {
     const { width, height } = a.trim;
