@@ -190,6 +190,39 @@ function placeFolder(sprites, folder, home) {
     return key;
 }
 
+// loose images only have their file name to go by. the same picture again updates its sprite, a different one asks
+// before it replaces anything. two different ones with the same name in one go are both kept
+function placeLoose(sprites) {
+    const exact = new Map(state.sprites.map((sprite) => [sprite.path, sprite]));
+    // Hero.png and hero.png are the same file on Windows and Mac
+    const lower = new Map(state.sprites.map((sprite) => [sprite.path.toLowerCase(), sprite]));
+    const old = (path) => exact.get(path) || lower.get(path.toLowerCase());
+    const slot = (path) => old(path) ? old(path).path : path.toLowerCase();
+    const placed = new Map();
+    const isTaken = (sprite) => (path) => {
+        const other = placed.get(slot(path)) || old(path);
+
+        return other ? !sameImage(sprite, other) : state.unreadable.has(path);
+    };
+    const clashes = sprites.filter((sprite) => old(sprite.path) && !sameImage(sprite, old(sprite.path)));
+    const replace = clashes.length > 0 && confirmReplace(clashes, freePath(clashes[0].path, isTaken(clashes[0])));
+    for(const sprite of sprites) {
+        const other = old(sprite.path);
+        const free = !placed.has(slot(sprite.path)) && (!other || replace || sameImage(sprite, other));
+        const path = free ? sprite.path : freePath(sprite.path, isTaken(sprite));
+        sprite.path = old(path) ? old(path).path : path;
+        placed.set(slot(path), sprite);
+    }
+}
+
+function confirmReplace(clashes, renamed) {
+    const [{ path }] = clashes;
+
+    return confirm(clashes.length === 1
+        ? `${path} is already in the project and looks different. OK replaces it. Cancel keeps both, the new one goes in as ${renamed}.`
+        : `${clashes.length} of those images look different from the sprites with the same file name, like ${path}. OK replaces them. Cancel keeps both, the new ones get a number added (${renamed}).`);
+}
+
 function rememberOrigins(added) {
     const paths = new Set([...state.sprites.map((sprite) => sprite.path), ...state.unreadable]);
     const kept = Object.entries(state.settings.origins || {}).filter(([path]) => paths.has(path));
@@ -236,12 +269,15 @@ async function projectReady() {
 function putSprites(sprites, { folder = '', home = '', pasted = false }) {
     if(pasted) {
         renamePasted(sprites);
+    } else if(!folder) {
+        placeLoose(sprites);
     }
 
     const files = sprites.map((sprite) => sprite.path);
     const key = folder ? placeFolder(sprites, folder, home) : '';
-    const paths = new Set(sprites.map((sprite) => sprite.path));
-    state.sprites = [...state.sprites.filter((sprite) => !paths.has(sprite.path)), ...sprites];
+    // the same loose picture can be in there twice, one of them is enough
+    const added = new Map(sprites.map((sprite) => [sprite.path, sprite]));
+    state.sprites = [...state.sprites.filter((sprite) => !added.has(sprite.path)), ...added.values()];
     rememberOrigins(key ? Object.fromEntries(sprites.map((sprite, idx) => [sprite.path, `${key}/${files[idx]}`])) : {});
 }
 
@@ -291,13 +327,13 @@ function fromInput(input, folder) {
     addFiles(entries, root);
 }
 
-function freePath(name, taken) {
+function freePath(name, isTaken) {
     const dot = name.lastIndexOf('.');
     const base = dot > 0 ? name.slice(0, dot) : name;
     const ext = dot > 0 ? name.slice(dot) : '';
     let idx = 1;
     let path = name;
-    while(taken.has(path)) {
+    while(isTaken(path)) {
         idx++;
         path = `${base}_${idx}${ext}`;
     }
@@ -309,7 +345,7 @@ function freePath(name, taken) {
 function renamePasted(sprites) {
     const taken = new Set(state.sprites.map((sprite) => sprite.path));
     for(const sprite of sprites) {
-        sprite.path = freePath(sprite.path, taken);
+        sprite.path = freePath(sprite.path, (path) => taken.has(path));
         taken.add(sprite.path);
     }
 }
@@ -331,9 +367,14 @@ function fromPaste(event) {
 async function readDrop(items) {
     const nested = await Promise.all(items.map((entry) => readEntry(entry)));
 
-    return items.map((item, idx) => item.isDirectory
-        ? { entries: nested[idx].map(({ file, path }) => ({ file, path: withoutRoot(path) })), folder: item.name, home: items.length > 1 ? item.name + '/' : '' }
-        : { entries: nested[idx] });
+    const folders = items.map((item, idx) => ({ item, entries: nested[idx] })).filter(({ item }) => item.isDirectory);
+    const loose = nested.filter((_, idx) => !items[idx].isDirectory).flat();
+
+    return [{ entries: loose }, ...folders.map(({ item, entries }) => ({
+        entries: entries.map(({ file, path }) => ({ file, path: withoutRoot(path) })),
+        folder: item.name,
+        home: items.length > 1 ? item.name + '/' : '',
+    }))];
 }
 
 function fromDrop(event) {

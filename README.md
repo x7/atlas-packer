@@ -59,7 +59,7 @@ To use a different port, run `node server.js --port 3000` instead.
 
 ## Using it
 
-Drag some images or a whole folder onto the window, or use the Add images and Add folder buttons. The atlas packs straight away and updates live whenever you change a setting. You can also paste images with Ctrl+V, like a screenshot or an image copied from an editor; a pasted image whose name is already taken gets a number added (image_2.png). PNG, JPEG, GIF, WebP, BMP and AVIF files all work. Hidden files and folders (starting with a dot) are skipped.
+Drag some images or a whole folder onto the window, or use the Add images and Add folder buttons. The atlas packs straight away and updates live whenever you change a setting. You can also paste images with Ctrl+V, like a screenshot or an image copied from an editor; a pasted image whose name is already taken gets a number added (image_2.png). If you add an image whose file name is already taken by a different picture, it asks whether to replace the old one or keep both. PNG, JPEG, GIF, WebP, BMP and AVIF files all work. Hidden files and folders (starting with a dot) are skipped.
 
 A folder you add by itself goes in without its own name, so `hero/run_01.png` becomes `run_01`. If you then add another folder that has the same file names, that one keeps its name (`enemy/run_01`) so nothing gets replaced. Adding the same folder again updates its sprites. Two folders can have the same name too, like `hero/run` and `enemy/run`: if most of the images are different from last time, it asks whether to replace the old ones or keep both.
 
