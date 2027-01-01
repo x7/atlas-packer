@@ -37,7 +37,7 @@ You can export as a Phaser 3 multiatlas, or as TexturePacker style JSON Hash or 
 * Spine and libGDX `.atlas`
 * Godot 4, one `AtlasTexture` `.tres` per sprite that you can use anywhere a texture goes
 * Unity `.tpsheet`, which needs the free TexturePacker Importer from the Asset Store
-* CSS sprites, one class per sprite
+* CSS sprites, one class per sprite. Characters a class can't have turn into a dash, so `hero/run` is `atlas-hero-run`. If you also have a `hero-run`, that one keeps the class and `hero/run` gets `atlas-hero_2frun`, with its name in a comment next to it
 
 The settings panel shows the code to load whichever one you picked. For Phaser, if you have numbered frames like `run_01` and `run_02`, they also go into an `atlas_anims.json` file that `this.load.animation` reads, so every animation is ready to `play` without writing `anims.create` yourself.
 

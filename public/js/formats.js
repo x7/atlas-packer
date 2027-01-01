@@ -309,20 +309,53 @@ function cssClass(settings, name) {
     return `${cssBase(settings)}-${cssSafe(name)}`;
 }
 
+// like cssSafe, but every replaced character keeps its code: hero/run is hero_2frun
+function cssCoded(text) {
+    return text.replace(/[^\p{L}\p{M}\p{N}_-]/gu, (char) => `_${char.codePointAt(0).toString(16)}`);
+}
+
+// hero/run and hero-run both come out as hero-run. the name that needs no change keeps it, the others get the coded one.
+// only the names count, not the packing, so a class stays the same when the sprites move around
+function cssClasses(pages, settings) {
+    const names = [...new Set(allNames(pages))].sort((a, b) => (cssSafe(b) === b) - (cssSafe(a) === a) || (a < b ? -1 : 1));
+    const plain = new Set(names.map(cssSafe));
+    const taken = new Set();
+
+    return new Map(names.map((name) => {
+        let safe = cssSafe(name);
+        if(taken.has(safe)) {
+            safe = cssCoded(name);
+            while(taken.has(safe) || plain.has(safe)) {
+                safe += '_';
+            }
+        }
+
+        taken.add(safe);
+
+        return [name, cssClass(settings, safe)];
+    }));
+}
+
+// says which sprite it is when the class isn't the usual one
+function cssNote(settings, name, className) {
+    return className === cssClass(settings, name) ? '' : ` /* ${name.replace(/\*\//g, '* /')} */`;
+}
+
 function offset(value) {
     return value ? `-${value}px` : '0';
 }
 
-function cssRule(settings, entry, image) {
+function cssRule(settings, entry, image, className) {
     const { frame, spriteSourceSize: trim, sourceSize: orig } = entry;
     const margin = [trim.y, orig.w - trim.x - frame.w, orig.h - trim.y - frame.h, trim.x].map((value) => (value ? value + 'px' : '0')).join(' ');
 
-    return `.${cssClass(settings, entry.filename)} { background-image: url(${image}); background-position: ${offset(frame.x)} ${offset(frame.y)}; width: ${frame.w}px; height: ${frame.h}px; margin: ${margin}; }`;
+    return `.${className} { background-image: url(${image}); background-position: ${offset(frame.x)} ${offset(frame.y)}; width: ${frame.w}px; height: ${frame.h}px; margin: ${margin}; }${cssNote(settings, entry.filename, className)}`;
 }
 
 function cssFiles(pages, settings) {
     const count = pages.length;
-    const rules = pages.flatMap((page, idx) => pageEntries(page, settings).map((entry) => cssRule(settings, entry, imageName(settings, idx, count))));
+    const classes = cssClasses(pages, settings);
+    const rules = pages.flatMap((page, idx) => pageEntries(page, settings).map((entry) => cssRule(settings, entry, imageName(settings, idx, count), classes.get(entry.filename))));
     const base = cssBase(settings);
     const head = [`/* ${APP.app}: use class="${base} ${cssClass(settings, 'name')}" */`, `.${base} { display: inline-block; background-repeat: no-repeat; }`];
 
@@ -333,7 +366,7 @@ function cssCode(pages, settings) {
     return [
         `<link rel="stylesheet" href="${settings.name}.css">`,
         '',
-        `<span class="${cssBase(settings)} ${cssClass(settings, allNames(pages)[0])}"></span>`,
+        `<span class="${cssBase(settings)} ${cssClasses(pages, settings).get(allNames(pages)[0])}"></span>`,
     ].join('\n');
 }
 
