@@ -1,6 +1,6 @@
 import { packRects } from './atlas.js';
 
-// packing a few hundred sprites takes most of a second, doing it here keeps the page responsive
+// packing thousands of sprites can take a while, doing it here keeps the page responsive
 self.onmessage = ({ data }) => {
     const { id, rects, settings } = data;
     try {

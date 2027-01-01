@@ -22,27 +22,50 @@ function contains(outer, inner) {
     return inner.x >= outer.x && inner.y >= outer.y && inner.x + inner.width <= outer.x + outer.width && inner.y + inner.height <= outer.y + outer.height;
 }
 
-function splitFree(free, used) {
-    if (!overlaps(free, used)) {
-        return [free];
-    }
-    const right = used.x + used.width;
-    const bottom = used.y + used.height;
-    const pieces = [
-        used.x > free.x && { x: free.x, y: free.y, width: used.x - free.x, height: free.height },
-        right < free.x + free.width && { x: right, y: free.y, width: free.x + free.width - right, height: free.height },
-        used.y > free.y && { x: free.x, y: free.y, width: free.width, height: used.y - free.y },
-        bottom < free.y + free.height && { x: free.x, y: bottom, width: free.width, height: free.y + free.height - bottom },
-    ];
-
-    return pieces.filter(Boolean);
+function freeRect(x, y, width, height) {
+    return { x, y, width, height, area: width * height };
 }
 
-function prune(rects) {
-    const sorted = rects.slice().sort((a, b) => b.width * b.height - a.width * a.height);
+// the parts of a free area that are still free around a new sprite, they can overlap each other
+function splitFree(free, used) {
+    const right = used.x + used.width;
+    const bottom = used.y + used.height;
+    const pieces = [];
+    if (used.x > free.x) {
+        pieces.push(freeRect(free.x, free.y, used.x - free.x, free.height));
+    }
+    if (right < free.x + free.width) {
+        pieces.push(freeRect(right, free.y, free.x + free.width - right, free.height));
+    }
+    if (used.y > free.y) {
+        pieces.push(freeRect(free.x, free.y, free.width, used.y - free.y));
+    }
+    if (bottom < free.y + free.height) {
+        pieces.push(freeRect(free.x, bottom, free.width, free.y + free.height - bottom));
+    }
+
+    return pieces;
+}
+
+// biggest first, without the ones that are inside another. areas the new sprite didn't touch weren't inside
+// another before and can't be now, so only the fresh pieces need checking
+function updateFree(free, used) {
+    const all = [];
+    const fresh = new Set();
+    for (const rect of free) {
+        if (!overlaps(rect, used)) {
+            all.push(rect);
+            continue;
+        }
+        for (const piece of splitFree(rect, used)) {
+            all.push(piece);
+            fresh.add(piece);
+        }
+    }
+
     const kept = [];
-    for (const rect of sorted) {
-        if (!kept.some((big) => contains(big, rect))) {
+    for (const rect of all.sort((a, b) => b.area - a.area)) {
+        if (!fresh.has(rect) || !kept.some((big) => contains(big, rect))) {
             kept.push(rect);
         }
     }
@@ -50,49 +73,81 @@ function prune(rects) {
     return kept;
 }
 
-function contactScore(bin, x, y, width, height) {
-    const touch = (a1, a2, b1, b2) => Math.max(0, Math.min(a2, b2) - Math.max(a1, b1));
+function addEdge(edges, at, from, to) {
+    const list = edges.get(at);
+    if (list) {
+        list.push(from, to);
+        return;
+    }
+
+    edges.set(at, [from, to]);
+}
+
+// how much of from..to the edges at this position cover
+function touching(edges, at, from, to) {
+    const list = edges.get(at);
+    if (!list) {
+        return 0;
+    }
+
     let ret = 0;
-    ret += x === 0 || x + width === bin.width ? height : 0;
-    ret += y === 0 || y + height === bin.height ? width : 0;
-    for (const used of bin.used) {
-        const sideBySide = used.x === x + width || used.x + used.width === x;
-        const stacked = used.y === y + height || used.y + used.height === y;
-        ret += sideBySide ? touch(used.y, used.y + used.height, y, y + height) : 0;
-        ret += stacked ? touch(used.x, used.x + used.width, x, x + width) : 0;
+    for (let idx = 0; idx < list.length; idx += 2) {
+        ret += Math.max(0, Math.min(list[idx + 1], to) - Math.max(list[idx], from));
     }
 
     return ret;
 }
 
+function contactScore(bin, x, y, width, height) {
+    let ret = 0;
+    ret += x === 0 || x + width === bin.width ? height : 0;
+    ret += y === 0 || y + height === bin.height ? width : 0;
+    ret += touching(bin.lefts, x + width, y, y + height) + touching(bin.rights, x, y, y + height);
+    ret += touching(bin.tops, y + height, x, x + width) + touching(bin.bottoms, y, x, x + width);
+
+    return ret;
+}
+
+// two numbers, the second one decides when the first is the same. lower is better
 const SCORES = {
-    'short-side': (bin, free, w, h) => [free.width - w, free.height - h].sort((a, b) => a - b),
-    'long-side': (bin, free, w, h) => [free.width - w, free.height - h].sort((a, b) => b - a),
-    area: (bin, free, w, h) => [free.width * free.height - w * h, Math.min(free.width - w, free.height - h)],
-    'bottom-left': (bin, free, w, h) => [free.y + h, free.x],
-    contact: (bin, free, w, h) => [-contactScore(bin, free.x, free.y, w, h), 0],
+    'short-side': [(bin, free, w, h) => Math.min(free.width - w, free.height - h), (bin, free, w, h) => Math.max(free.width - w, free.height - h)],
+    'long-side': [(bin, free, w, h) => Math.max(free.width - w, free.height - h), (bin, free, w, h) => Math.min(free.width - w, free.height - h)],
+    area: [(bin, free, w, h) => free.area - w * h, (bin, free, w, h) => Math.min(free.width - w, free.height - h)],
+    'bottom-left': [(bin, free, w, h) => free.y + h, (bin, free) => free.x],
+    contact: [(bin, free, w, h) => -contactScore(bin, free.x, free.y, w, h), () => 0],
 };
 
-function better(a, b) {
-    return !b || a[0] < b[0] || (a[0] === b[0] && a[1] < b[1]);
-}
-
 function createBin(width, height) {
-    return { width, height, free: [{ x: 0, y: 0, width, height }], used: [] };
+    return { width, height, free: [freeRect(0, 0, width, height)], lefts: new Map(), rights: new Map(), tops: new Map(), bottoms: new Map() };
 }
 
-function spotsFor(bin, width, height, heuristic, rotated) {
-    return bin.free.filter((rect) => rect.width >= width && rect.height >= height)
-        .map((free) => ({ x: free.x, y: free.y, width, height, rotated, score: SCORES[heuristic](bin, free, width, height) }));
+function bestSpot(bin, width, height, heuristic, rotated, start) {
+    const [first, second] = SCORES[heuristic];
+    let best = start;
+    for (const free of bin.free) {
+        if (free.width < width || free.height < height) {
+            continue;
+        }
+        const score = first(bin, free, width, height);
+        if (best && score > best.score) {
+            continue;
+        }
+        const tie = second(bin, free, width, height);
+        if (!best || score < best.score || tie < best.tie) {
+            best = { x: free.x, y: free.y, width, height, rotated, score, tie };
+        }
+    }
+
+    return best;
 }
 
 function findSpot(bin, item, heuristic, rotate) {
-    const spots = spotsFor(bin, item.width, item.height, heuristic, false);
-    if(turns(item, rotate)) {
-        spots.push(...spotsFor(bin, item.height, item.width, heuristic, true));
+    const upright = bestSpot(bin, item.width, item.height, heuristic, false, null);
+    if(!turns(item, rotate)) {
+        return upright;
     }
 
-    return spots.reduce((best, spot) => (better(spot.score, best && best.score) ? spot : best), null);
+    return bestSpot(bin, item.height, item.width, heuristic, true, upright);
 }
 
 function turns(item, rotate) {
@@ -116,25 +171,36 @@ function fits(item, width, height, rotate) {
 }
 
 function place(bin, rect) {
-    bin.used.push(rect);
-    bin.free = prune(bin.free.flatMap((free) => splitFree(free, rect)));
+    addEdge(bin.lefts, rect.x, rect.y, rect.y + rect.height);
+    addEdge(bin.rights, rect.x + rect.width, rect.y, rect.y + rect.height);
+    addEdge(bin.tops, rect.y, rect.x, rect.x + rect.width);
+    addEdge(bin.bottoms, rect.y + rect.height, rect.x, rect.x + rect.width);
+    bin.free = updateFree(bin.free, rect);
 }
 
-function fillBin(items, width, height, heuristic, order, rotate) {
+// needAll gives up at the first sprite that doesn't fit and returns null
+function fillBin(sorted, width, height, heuristic, rotate, needAll) {
     const bin = createBin(width, height);
     const frames = [];
     let area = 0;
-    for (const item of items.slice().sort(ORDERS[order])) {
+    for (const item of sorted) {
         const spot = findSpot(bin, item, heuristic, rotate);
+        if (!spot && needAll) {
+            return null;
+        }
         if (!spot) {
             continue;
         }
-        place(bin, { x: spot.x, y: spot.y, width: spot.width, height: spot.height });
+        place(bin, spot);
         frames.push({ item, x: spot.x, y: spot.y, rotated: spot.rotated });
         area += item.width * item.height;
     }
 
     return { frames, area };
+}
+
+function sortAll(items) {
+    return Object.fromEntries(Object.entries(ORDERS).map(([name, order]) => [name, items.slice().sort(order)]));
 }
 
 function extent(frames) {
@@ -151,11 +217,16 @@ function strategies(heuristic) {
 }
 
 function bestFill(items, width, height, heuristic, rotate) {
+    const sorted = sortAll(items);
     let best = null;
     for (const [name, order] of strategies(heuristic)) {
-        const fill = fillBin(items, width, height, name, order, rotate);
+        const fill = fillBin(sorted[order], width, height, name, rotate, false);
         if (!best || fill.area > best.area) {
             best = fill;
+        }
+        // nothing later can beat having everything
+        if (best.frames.length === items.length) {
+            return best;
         }
     }
 
@@ -244,10 +315,13 @@ function trialSizes(items, maxWidth, maxHeight, rotate) {
 }
 
 function tightest(items, maxWidth, maxHeight, heuristic, rotate) {
+    const sorted = sortAll(items);
     for (const size of trialSizes(items, maxWidth, maxHeight, rotate).slice(0, 60)) {
-        const fill = bestFill(items, size.width, size.height, heuristic, rotate);
-        if (fill.frames.length === items.length) {
-            return fill;
+        for (const [name, order] of strategies(heuristic)) {
+            const fill = fillBin(sorted[order], size.width, size.height, name, rotate, true);
+            if (fill) {
+                return fill;
+            }
         }
     }
 

@@ -1,9 +1,11 @@
 import { HEURISTICS } from './pack.js';
 import { isImage, loadSprite, frameName, ignoreTest, sameImage } from './sprites.js';
-import { collect, prepareFor, sourceBox, pivotOf, assemble, packRects, renderPage, imageName, imageType, findSequences, sequenceName, spriteSettingsOf, canRotate, placedSize, IMAGE_TYPES, PIVOTS } from './atlas.js';
+import { collect, prepareFor, sliceOf, sourceBox, pivotOf, assemble, packRects, renderPage, imageName, imageType, findSequences, sequenceName, spriteSettingsOf, canRotate, placedSize, IMAGE_TYPES, PIVOTS } from './atlas.js';
 import { FORMATS, dataFiles, loaderCode, codeTitle } from './formats.js';
 import { zip } from './zip.js';
+import { guessCell, cellsOf, isEmpty, cut } from './sheet.js';
 import { encodePng, toCanvas } from './pixels.js';
+import { sampleFiles, makeArt } from './sample.js';
 import { listProjects, loadProject, createProject, saveProject, renameProject, revealProject, duplicateProject, deleteProject, putFile, clearOutput, fetchSprite, thumbUrl, watchProject } from './projects.js';
 
 const SETTINGS_KEY = 'atlas-packer:settings';
@@ -18,6 +20,8 @@ const DEFAULTS = {
     scale: 1, scaleMode: 'smooth', trim: true, threshold: 0, dedupe: true, stripExtension: true, keepFolders: true, pivot: 'none', bleed: false, animFps: 12, halfSize: false, source: '',
     trimMode: 'trim', trimMargin: 0, premultiply: false, ignore: '', spriteSettings: {},
 };
+
+const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
 
 const $ = (selector) => document.querySelector(selector);
 
@@ -41,6 +45,85 @@ function h(tag, attrs = {}, ...children) {
     return node;
 }
 
+function icon(name, className = '') {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+    svg.setAttribute('class', `icon ${className}`.trim());
+    svg.setAttribute('aria-hidden', 'true');
+    use.setAttribute('href', `#i-${name}`);
+    svg.append(use);
+
+    return svg;
+}
+
+function iconButton(name, title, onclick) {
+    return h('button', { class: 'button flat square small', title, 'aria-label': title, onclick }, icon(name));
+}
+
+function dialogOpen() {
+    return Boolean(document.querySelector('dialog[open]'));
+}
+
+let lastAsk = Promise.resolve();
+
+// resolves to true when the main button is pressed, anything else that closes it is a no.
+// one at a time, two drops can both have a question
+function ask(title, text, okLabel, { cancel = 'Cancel', danger = true } = {}) {
+    const answer = lastAsk.then(() => openAsk({ title, text, okLabel, cancel, danger }));
+    lastAsk = answer;
+
+    return answer;
+}
+
+function openAsk({ title, text, okLabel, cancel, danger }) {
+    const dialog = $('#ask');
+    $('#ask-title').textContent = title;
+    $('#ask-text').textContent = text;
+    $('#ask-ok').textContent = okLabel;
+    $('#ask-ok').className = `button ${danger ? 'danger' : 'primary'}`;
+    $('#ask-cancel').textContent = cancel;
+    dialog.returnValue = '';
+    dialog.showModal();
+    $('#ask-cancel').focus();
+
+    return new Promise((resolve) => {
+        dialog.addEventListener('close', () => resolve(dialog.returnValue === 'ok'), { once: true });
+    });
+}
+
+class Question extends Error {
+    constructor(details) {
+        super(details.title);
+        this.details = details;
+    }
+}
+
+// finding a place for new sprites can't stop halfway to wait for an answer, the list could change meanwhile.
+// so a question stops it before it has touched anything, and it starts over once there's an answer
+async function withAnswers(run) {
+    const answers = new Map();
+    const question = (details) => {
+        const key = details.title + details.text;
+        if(!answers.has(key)) {
+            throw new Question(details);
+        }
+
+        return answers.get(key);
+    };
+    for(;;) {
+        try {
+            return run(question);
+        } catch(error) {
+            if(!(error instanceof Question)) {
+                throw error;
+            }
+
+            const { title, text, okLabel } = error.details;
+            answers.set(title + text, await ask(title, text, okLabel, { cancel: 'Keep both', danger: false }));
+        }
+    }
+}
+
 const store = {
     get(key, fallback) {
         try {
@@ -60,7 +143,7 @@ const store = {
 const state = {
     sprites: [],
     settings: withoutProject(store.get(SETTINGS_KEY, DEFAULTS)),
-    view: store.get(VIEW_KEY, { background: 'checker', outlines: true, closed: [], sort: 'name' }),
+    view: store.get(VIEW_KEY, { background: 'checker', outlines: true, closed: ['Linked folder'], sort: 'name', list: 'list' }),
     result: null,
     pageImages: [],
     page: 0,
@@ -77,6 +160,9 @@ const state = {
     sourceError: '',
     loading: false,
     offline: false,
+    tab: 'atlas',
+    folded: new Set(),
+    picked: new Set(),
 };
 
 async function readEntry(entry, prefix = '') {
@@ -144,7 +230,7 @@ function newFolderKey(folder) {
 
 // the browser never says where a folder is, only its name, so two folders with the same name are told apart by
 // their images. most of them being the same as last time means it's the same folder, otherwise it has to ask
-function sameFolder(sprites, folder) {
+function sameFolder(sprites, folder, question) {
     const found = [...foldersNamed(folder)].map(([key, files]) => {
         const shared = sprites.filter(({ path }) => files.has(path));
         const changed = shared.filter((sprite) => !sameImage(sprite, files.get(sprite.path)));
@@ -160,16 +246,20 @@ function sameFolder(sprites, folder) {
         const [first] = changed.map(({ path }) => files.get(path).path).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
         const more = changed.length > 1 ? ` and ${changed.length - 1} more` : '';
 
-        return confirm(`Is this the same "${folder}" folder you added before? Its images look different now. OK replaces ${first}${more}. Cancel if it's another folder with the same name, that keeps both.`);
+        return question({
+            title: `Is this the same "${folder}" folder as before?`,
+            text: `Its images look different now. Replacing changes ${first}${more}. If it's another folder that has the same name, keep both.`,
+            okLabel: 'Replace',
+        });
     });
 }
 
 // a folder added by itself goes in without its name, unless that would replace sprites from another folder.
 // adding the same folder again updates its sprites wherever they went the first time.
 // home is where its sprites go when nothing is in the way. returns the name its sprites are remembered by
-function placeFolder(sprites, folder, home) {
+function placeFolder(sprites, folder, home, question) {
     const origins = state.settings.origins || {};
-    const same = sameFolder(sprites, folder);
+    const same = sameFolder(sprites, folder, question);
     const another = !same && foldersNamed(folder).size > 0;
     const placed = same ? same.files : new Map();
     const mine = new Set([...placed.values()].map(({ path }) => path));
@@ -179,7 +269,11 @@ function placeFolder(sprites, folder, home) {
     const before = [...placed].map(([file, { path }]) => path.slice(0, path.length - file.length)).find(Boolean);
     // projects from before folders were remembered, and images added one by one
     const unknown = !before && !another && clashes.length > 0 && clashes.every((path) => !origins[path]);
-    const replace = unknown && confirm(`${clashes.length} image${clashes.length === 1 ? '' : 's'} in "${folder}" would replace sprites with the same file name. Replace them? Cancel keeps both, the new ones go in as ${freeFolder(folder)}…`);
+    const replace = unknown && question({
+        title: `Replace ${clashes.length} sprite${clashes.length === 1 ? '' : 's'}?`,
+        text: `"${folder}" has images with the same file name as sprites you already have. If you keep both, the new ones go into ${freeFolder(folder)}`,
+        okLabel: 'Replace',
+    });
     const prefix = before || (another || (clashes.length && !replace) ? freeFolder(folder) : start);
     const key = same ? same.key : newFolderKey(folder);
 
@@ -192,7 +286,7 @@ function placeFolder(sprites, folder, home) {
 
 // loose images only have their file name to go by. the same picture again updates its sprite, a different one asks
 // before it replaces anything. two different ones with the same name in one go are both kept
-function placeLoose(sprites) {
+function placeLoose(sprites, question) {
     const exact = new Map(state.sprites.map((sprite) => [sprite.path, sprite]));
     // Hero.png and hero.png are the same file on Windows and Mac
     const lower = new Map(state.sprites.map((sprite) => [sprite.path.toLowerCase(), sprite]));
@@ -205,7 +299,7 @@ function placeLoose(sprites) {
         return other ? !sameImage(sprite, other) : state.unreadable.has(path);
     };
     const clashes = sprites.filter((sprite) => old(sprite.path) && !sameImage(sprite, old(sprite.path)));
-    const replace = clashes.length > 0 && confirmReplace(clashes, freePath(clashes[0].path, isTaken(clashes[0])));
+    const replace = clashes.length > 0 && question(replaceQuestion(clashes, freePath(clashes[0].path, isTaken(clashes[0]))));
     for(const sprite of sprites) {
         const other = old(sprite.path);
         const free = !placed.has(slot(sprite.path)) && (!other || replace || sameImage(sprite, other));
@@ -215,12 +309,21 @@ function placeLoose(sprites) {
     }
 }
 
-function confirmReplace(clashes, renamed) {
+function replaceQuestion(clashes, renamed) {
     const [{ path }] = clashes;
+    if(clashes.length === 1) {
+        return {
+            title: `Replace ${path}?`,
+            text: `It's already in the project and the new one looks different. If you keep both, the new one is added as ${renamed}.`,
+            okLabel: 'Replace',
+        };
+    }
 
-    return confirm(clashes.length === 1
-        ? `${path} is already in the project and looks different. OK replaces it. Cancel keeps both, the new one goes in as ${renamed}.`
-        : `${clashes.length} of those images look different from the sprites with the same file name, like ${path}. OK replaces them. Cancel keeps both, the new ones get a number added (${renamed}).`);
+    return {
+        title: `Replace ${clashes.length} sprites?`,
+        text: `These images have the same file names as sprites you already have, like ${path}, but look different. If you keep both, the new ones get a number, like ${renamed}.`,
+        okLabel: 'Replace',
+    };
 }
 
 function rememberOrigins(added) {
@@ -266,15 +369,15 @@ async function projectReady() {
 }
 
 // adds one folder's sprites, or some loose images when there's no folder
-function putSprites(sprites, { folder = '', home = '', pasted = false }) {
+function putSprites(sprites, { folder = '', home = '', pasted = false }, question) {
     if(pasted) {
         renamePasted(sprites);
     } else if(!folder) {
-        placeLoose(sprites);
+        placeLoose(sprites, question);
     }
 
     const files = sprites.map((sprite) => sprite.path);
-    const key = folder ? placeFolder(sprites, folder, home) : '';
+    const key = folder ? placeFolder(sprites, folder, home, question) : '';
     // the same loose picture can be in there twice, one of them is enough
     const added = new Map(sprites.map((sprite) => [sprite.path, sprite]));
     state.sprites = [...state.sprites.filter((sprite) => !added.has(sprite.path)), ...added.values()];
@@ -302,9 +405,19 @@ async function readGroups(from) {
     setStatus(`Loading ${images.length} image${images.length === 1 ? '' : 's'}…`);
     const loaded = await Promise.all(images.map(({ file, path }) => loadSprite(file, path).catch(() => null)));
     const good = loaded.filter(Boolean);
+    const change = { gone: [], added: [] };
     for(const group of groups) {
-        putSprites(loaded.filter((sprite, idx) => sprite && images[idx].group === group), group);
+        const mine = loaded.filter((sprite, idx) => sprite && images[idx].group === group);
+        const part = await withAnswers((question) => {
+            const before = state.sprites;
+            putSprites(mine, group, question);
+
+            return spriteChange(before, state.sprites);
+        });
+        change.gone.push(...part.gone);
+        change.added.push(...part.added);
     }
+    remember(`adding ${countText(change.added.length)}`, change);
 
     state.sprites.sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
     state.fitted = false;
@@ -351,7 +464,7 @@ function renamePasted(sprites) {
 }
 
 function fromPaste(event) {
-    if(/^(INPUT|SELECT|TEXTAREA)$/.test(event.target.tagName) || $('#projects').open) {
+    if(/^(INPUT|SELECT|TEXTAREA)$/.test(event.target.tagName) || dialogOpen()) {
         return;
     }
 
@@ -386,6 +499,119 @@ function fromDrop(event) {
     addGroups(readDrop(items));
 }
 
+function countText(count) {
+    return `${count} sprite${count === 1 ? '' : 's'}`;
+}
+
+// --- undo: each step says what changed, not how everything looked, so undoing one
+// never brings back an old version of a file that was edited on disk since ---
+
+const HISTORY_MAX = 100;
+const MERGE_MS = 900;
+const history = { done: [], undone: [] };
+
+function spriteChange(before, after) {
+    const old = new Set(before);
+    const now = new Set(after);
+
+    return { gone: before.filter((sprite) => !now.has(sprite)), added: after.filter((sprite) => !old.has(sprite)) };
+}
+
+function settingsChange(before, after) {
+    const keys = Object.keys(after).filter((key) => key !== 'origins' && before[key] !== after[key]);
+    const pick = (from) => Object.fromEntries(keys.map((key) => [key, from[key]]));
+
+    return keys.length ? { keys: keys.join(), before: pick(before), after: pick(after) } : null;
+}
+
+function remember(label, { gone = [], added = [], settings = null }) {
+    if(!gone.length && !added.length && !settings) {
+        return;
+    }
+
+    const last = history.done[history.done.length - 1];
+    const now = Date.now();
+    history.undone = [];
+    // dragging a slider is one step
+    if(settings && last && last.settings && last.settings.keys === settings.keys && now - last.time < MERGE_MS) {
+        last.settings.after = settings.after;
+        last.time = now;
+        return;
+    }
+
+    history.done = [...history.done, { label, gone, added, settings, time: now }].slice(-HISTORY_MAX);
+    renderHistory();
+}
+
+function clearHistory() {
+    history.done = [];
+    history.undone = [];
+    renderHistory();
+}
+
+function renderHistory() {
+    for(const [id, list, word, keys] of [['#undo', history.done, 'Undo', `${MOD} Z`], ['#redo', history.undone, 'Redo', `${MOD} Shift Z`]]) {
+        const last = list[list.length - 1];
+        $(id).disabled = !last;
+        $(id).title = last ? `${word} ${last.label} (${keys})` : `Nothing to ${word.toLowerCase()}`;
+    }
+}
+
+// returns how many couldn't come back because something else has their name now
+function swapSprites(out, back) {
+    const gone = new Set(out);
+    const leaving = state.sprites.filter((sprite) => gone.has(sprite));
+    const staying = state.sprites.filter((sprite) => !gone.has(sprite));
+    const taken = new Set([...staying.map(({ path }) => path), ...state.unreadable].map((path) => path.toLowerCase()));
+    const fits = back.filter(({ path }) => !taken.has(path.toLowerCase()));
+    forget(leaving);
+    for(const { path } of fits) {
+        // their files may be gone from the project by now, so they're saved again
+        state.removed.delete(path);
+        state.uploaded.delete(path);
+        state.stamps.delete(path);
+    }
+    state.sprites = [...staying, ...fits].sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
+
+    return back.length - fits.length;
+}
+
+function stepHistory(from, to, word) {
+    const step = history[from].pop();
+    if(!step || state.loading) {
+        if(step) {
+            history[from].push(step);
+        }
+
+        return;
+    }
+
+    const isUndo = from === 'done';
+    const skipped = swapSprites(isUndo ? step.added : step.gone, isUndo ? step.gone : step.added);
+    if(step.settings) {
+        state.settings = { ...state.settings, ...(isUndo ? step.settings.before : step.settings.after) };
+        store.set(SETTINGS_KEY, state.settings);
+        renderSettings();
+    }
+    // or the next change would be merged into a step that was undone
+    step.time = 0;
+    history[to].push(step);
+    if(!state.sprites.some((sprite) => sprite.id === state.selected)) {
+        state.selected = null;
+    }
+    renderHistory();
+    repack();
+    toast(skipped ? `${word} ${step.label}, except ${countText(skipped)} whose name is taken now` : `${word} ${step.label}`, { error: skipped > 0 });
+}
+
+function undo() {
+    stepHistory('done', 'undone', 'Undid');
+}
+
+function redo() {
+    stepHistory('undone', 'done', 'Redid');
+}
+
 function forget(sprites) {
     for(const sprite of sprites) {
         state.removed.add(sprite.path);
@@ -394,12 +620,19 @@ function forget(sprites) {
 
 function removeSprites(ids) {
     const gone = new Set(ids);
-    forget(state.sprites.filter((sprite) => gone.has(sprite.id)));
+    const leaving = state.sprites.filter((sprite) => gone.has(sprite.id));
+    if(!leaving.length) {
+        return;
+    }
+
+    forget(leaving);
     state.sprites = state.sprites.filter((sprite) => !gone.has(sprite.id));
     if(gone.has(state.selected)) {
         state.selected = null;
     }
 
+    remember(`removing ${countText(leaving.length)}`, { gone: leaving });
+    toast(`Removed ${countText(leaving.length)}`, { action: { label: 'Undo', run: undo } });
     repack();
 }
 
@@ -407,32 +640,50 @@ function removeSprite(id) {
     removeSprites([id]);
 }
 
-function removeSelected() {
+// the one that was clicked last, and any picked along with it
+function pickedSprites() {
     if(!state.selected) {
+        return [];
+    }
+
+    return state.sprites.filter((sprite) => sprite.id === state.selected || state.picked.has(sprite.id));
+}
+
+function removeSelected() {
+    const ids = new Set(pickedSprites().map((sprite) => sprite.id));
+    if(!ids.size) {
         return;
     }
 
-    const rows = [...document.querySelectorAll('.sprite-row')];
-    const idx = rows.findIndex((row) => Number(row.dataset.id) === state.selected);
-    if(idx < 0) {
-        return;
-    }
-
-    const next = rows[idx + 1] || rows[idx - 1];
-    removeSprite(state.selected);
+    const rows = [...document.querySelectorAll('.sprite-row')].map((row) => Number(row.dataset.id));
+    const last = rows.findLastIndex((id) => ids.has(id));
+    const next = rows.slice(last + 1)[0] || rows.slice(0, Math.max(0, last)).findLast((id) => !ids.has(id));
+    removeSprites(ids);
     if(next) {
-        selectSprite(Number(next.dataset.id));
+        selectSprite(next);
     }
 }
 
 function removeShown() {
     const shown = filteredSprites();
-    if(!shown.length || !confirm(`Remove the ${shown.length} sprite${shown.length === 1 ? '' : 's'} that match "${filterText()}"?`)) {
+    $('#search').value = '';
+    removeSprites(shown.map((sprite) => sprite.id));
+}
+
+async function clearSprites() {
+    const before = opened;
+    const count = countText(state.sprites.length);
+    const sure = await ask(`Remove ${count}?`, 'This empties the project. The images you added them from stay where they are, and you can still undo it.', 'Remove all');
+    if(!sure || opened !== before) {
         return;
     }
 
-    $('#search').value = '';
-    removeSprites(shown.map((sprite) => sprite.id));
+    state.unreadable = new Set();
+    removeSprites(state.sprites.map((sprite) => sprite.id));
+}
+
+async function addSamples() {
+    addFiles(await sampleFiles());
 }
 
 let packTimer = null;
@@ -594,43 +845,139 @@ function setStatus(text, isError = false) {
     $('#status').replaceChildren(h('span', { class: isError ? 'error' : '' }, text));
 }
 
-function copyText(text, message) {
-    return navigator.clipboard.writeText(text).then(() => setStatus(message), () => setStatus('Couldn\'t copy to the clipboard', true));
+const TOAST_MS = 3200;
+
+// for things that just finished, the status line is easy to miss
+function toast(text, { error = false, action = null } = {}) {
+    const close = () => node.remove();
+    const button = action ? h('button', { onclick: () => {
+        action.run();
+        close();
+    } }, action.label) : null;
+    const node = h('div', { class: 'toast' + (error ? ' error' : '') }, icon(error ? 'alert' : 'check'), h('span', {}, text), button);
+    $('#toasts').replaceChildren(node);
+    setTimeout(close, action || error ? TOAST_MS * 2 : TOAST_MS);
 }
 
-function formatBytes(pixels) {
-    return pixels >= 1e6 ? (pixels / 1e6).toFixed(1) + ' MP' : Math.round(pixels / 1e3) + ' KP';
+function copyText(text, message) {
+    return navigator.clipboard.writeText(text).then(() => {
+        setStatus(message);
+        toast('Copied');
+    }, () => setStatus('Couldn\'t copy to the clipboard', true));
+}
+
+function savedText({ sourcePixels, pixels }) {
+    const saved = Math.round((1 - pixels / sourcePixels) * 100);
+
+    return saved > 0 ? `${saved}% fewer pixels than the loose images` : null;
+}
+
+function stat(label, value, title) {
+    return h('div', { class: 'stat', title }, h('span', {}, label), h('b', {}, value));
+}
+
+function formatMemory(pixels) {
+    const bytes = pixels * 4;
+    if (bytes >= 1048576) {
+        return `${(bytes / 1048576).toFixed(1)} MB`;
+    }
+
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
 function renderStats() {
     const result = state.result;
     const ready = Boolean(result && result.pages.length);
-    for (const id of ['#download-zip', '#download-image', '#download-data', '#publish']) {
+    for (const id of ['#download-zip', '#download-image', '#download-data', '#publish', '#export-more']) {
         $(id).disabled = !ready;
     }
     $('#clear').disabled = !state.sprites.length;
+    $('#stats').hidden = !ready;
     if (!ready) {
         $('#stats').replaceChildren();
         return;
     }
-    const stat = result.stats;
-    const page = result.pages[0];
+
+    const page = result.pages[state.page] || result.pages[0];
+    const fill = Math.round(result.stats.fill * 100);
     $('#stats').replaceChildren(
-        h('b', {}, String(stat.pages)), stat.pages === 1 ? ' page · ' : ' pages · ',
-        h('b', {}, `${page.width}×${page.height}`), ' · ',
-        h('b', {}, Math.round(stat.fill * 100) + '%'), ' filled');
+        stat('Pages', String(result.stats.pages)),
+        stat('Page size', `${page.width}×${page.height}`),
+        stat('Space used', `${fill}%`, 'How much of the atlas is covered by sprites'),
+        stat('Texture memory', formatMemory(result.stats.pixels), 'What the pages take up on the graphics card, uncompressed'),
+        h('div', { class: 'meter' }, h('i', { style: `width: ${fill}%` })));
 }
 
-function spriteRow(sprite, frameOf) {
-    const prep = prepareFor(sprite, state.settings);
-    const thumb = h('canvas', { width: 28, height: 28 });
-    const ratio = Math.min(28 / sprite.width, 28 / sprite.height, 1);
+const THUMB_SIZE = 96;
+
+const thumbs = new WeakMap();
+
+function thumbOf(sprite) {
+    if (thumbs.has(sprite)) {
+        return thumbs.get(sprite);
+    }
+
+    const ratio = Math.min(THUMB_SIZE / sprite.width, THUMB_SIZE / sprite.height, 1);
+    const thumb = h('canvas', { class: ratio === 1 ? 'pixels' : '' });
     thumb.width = Math.max(1, Math.round(sprite.width * ratio));
     thumb.height = Math.max(1, Math.round(sprite.height * ratio));
     thumb.getContext('2d').drawImage(sprite.source, 0, 0, thumb.width, thumb.height);
+    thumbs.set(sprite, thumb);
+
+    return thumb;
+}
+
+// shift picks everything in between, ctrl or cmd adds or takes away one
+function pickSprite(id, event) {
+    if (event.shiftKey && state.selected) {
+        const rows = [...document.querySelectorAll('.sprite-row')].map((row) => Number(row.dataset.id));
+        const [from, to] = [rows.indexOf(state.selected), rows.indexOf(id)].sort((a, b) => a - b);
+        if (from >= 0) {
+            setPicked(state.selected, rows.slice(from, to + 1));
+            return;
+        }
+    }
+    if ((event.ctrlKey || event.metaKey) && state.selected) {
+        const ids = new Set(pickedSprites().map((sprite) => sprite.id));
+        if (ids.has(id) && ids.size > 1) {
+            ids.delete(id);
+            setPicked(ids.has(state.selected) ? state.selected : [...ids][0], ids);
+            return;
+        }
+        setPicked(state.selected, [...ids, id]);
+        return;
+    }
+    selectSprite(id);
+}
+
+function setPicked(id, ids) {
+    selectSprite(id);
+    state.picked = new Set(ids);
+    markRows();
+    renderSpritePanel();
+    queueDraw();
+}
+
+function pickAll() {
+    const shown = filteredSprites();
+    if (shown.length) {
+        const first = shown.find((sprite) => sprite.id === state.selected) || shown[0];
+        setPicked(first.id, shown.map((sprite) => sprite.id));
+    }
+}
+
+function markRows() {
+    const ids = new Set(pickedSprites().map((sprite) => sprite.id));
+    for (const row of document.querySelectorAll('.sprite-row')) {
+        row.classList.toggle('selected', ids.has(Number(row.dataset.id)));
+    }
+}
+
+function spriteRow(sprite, { frameOf, isIgnored, picked }, inFolder = false) {
+    const prep = prepareFor(sprite, state.settings);
     const frame = frameOf.get(sprite.id);
     const isDup = frame && frame.sprite.id !== sprite.id;
-    const ignored = ignoreTest(state.settings.ignore)(sprite.path);
+    const ignored = isIgnored(sprite.path);
     const trimmed = prep.trim.width !== prep.sourceW || prep.trim.height !== prep.sourceH;
     const name = frameName(sprite.path, state.settings);
     const slash = name.lastIndexOf('/') + 1;
@@ -640,14 +987,14 @@ function spriteRow(sprite, frameOf) {
         removeSprite(sprite.id);
     };
 
-    return h('div', { class: 'sprite-row' + (state.selected === sprite.id ? ' selected' : '') + (ignored ? ' ignored' : ''), 'data-id': sprite.id, title: tip, onclick: () => selectSprite(sprite.id), ondblclick: () => copyText(name, `Copied the frame name ${name}`) },
-        h('span', { class: 'sprite-thumb' }, thumb),
+    return h('div', { class: 'sprite-row' + (picked.has(sprite.id) ? ' selected' : '') + (ignored ? ' ignored' : ''), 'data-id': sprite.id, title: tip, onclick: (event) => pickSprite(sprite.id, event), ondblclick: () => copyText(name, `Copied the frame name ${name}`) },
+        h('span', { class: 'sprite-thumb' }, thumbOf(sprite)),
         h('span', { class: 'sprite-name' },
-            slash ? h('span', { class: 'folder' }, name.slice(0, slash)) : null, name.slice(slash),
-            isDup ? h('span', { class: 'tag', title: 'Same pixels as ' + frame.names[0] }, 'dup') : null,
+            slash && !inFolder ? h('span', { class: 'folder' }, name.slice(0, slash)) : null, name.slice(slash),
+            isDup ? h('span', { class: 'tag', title: 'Same pixels as ' + frame.names[0] }, 'same') : null,
             ignored ? h('span', { class: 'tag', title: 'Left out by the Ignore setting' }, 'ignored') : null),
         h('span', { class: 'sprite-meta' + (trimmed ? ' trimmed' : '') }, `${prep.sourceW}×${prep.sourceH}`),
-        h('button', { class: 'remove', title: 'Remove (Del)', onclick: remove }, '×'));
+        h('button', { class: 'remove', title: 'Remove (Del)', 'aria-label': `Remove ${name}`, onclick: remove }, icon('x')));
 }
 
 // hover and the animation preview ask for these all the time, so build them once per pack
@@ -702,14 +1049,70 @@ const SORTS = {
 function renderList() {
     const shown = filteredSprites().sort(SORTS[state.view.sort] || SORTS.name);
     $('#remove-shown').hidden = !filterText() || !shown.length;
-    $('#remove-shown').textContent = `Remove ${shown.length}`;
+    $('#remove-shown').textContent = `Remove ${shown.length} matching`;
     $('#sprite-count').textContent = state.sprites.length ? String(state.sprites.length) : '';
     if (!state.sprites.length) {
-        $('#sprite-list').replaceChildren(h('div', { class: 'list-empty' }, 'No sprites yet.'));
+        $('#sprite-list').replaceChildren(h('div', { class: 'list-empty' },
+            'Your sprites are listed here. Drop images anywhere in the window, or paste one. Already have a sprite sheet? Add it, click it and split it into frames.',
+            h('button', { class: 'button', onclick: addSamples }, 'Try sample sprites')));
         return;
     }
-    const frameOf = framesBySprite();
-    $('#sprite-list').replaceChildren(...shown.map((sprite) => spriteRow(sprite, frameOf)));
+    if (!shown.length) {
+        $('#sprite-list').replaceChildren(h('div', { class: 'list-empty' }, `Nothing matches "${filterText()}".`));
+        return;
+    }
+    const info = {
+        frameOf: framesBySprite(),
+        isIgnored: ignoreTest(state.settings.ignore),
+        picked: new Set(pickedSprites().map((sprite) => sprite.id)),
+    };
+    if (state.view.sort !== 'name' || !shown.some((sprite) => folderOf(sprite))) {
+        $('#sprite-list').replaceChildren(...shown.map((sprite) => spriteRow(sprite, info)));
+        return;
+    }
+
+    $('#sprite-list').replaceChildren(...byFolder(shown).flatMap(([folder, sprites]) => folderRows(folder, sprites, info)));
+}
+
+function folderOf(sprite) {
+    return sprite.path.slice(0, Math.max(0, sprite.path.lastIndexOf('/')));
+}
+
+// sprites that aren't in a folder go first
+function byFolder(sprites) {
+    const ret = new Map([['', []]]);
+    for (const sprite of sprites) {
+        const folder = folderOf(sprite);
+        if (!ret.has(folder)) {
+            ret.set(folder, []);
+        }
+        ret.get(folder).push(sprite);
+    }
+
+    return [...ret].filter(([, list]) => list.length);
+}
+
+function folderRows(folder, sprites, info) {
+    // a filter looks inside closed folders too
+    const folded = state.folded.has(folder) && !filterText();
+    const rows = folded ? [] : sprites.map((sprite) => spriteRow(sprite, info, Boolean(folder)));
+    if (!folder) {
+        return rows;
+    }
+
+    const head = h('button', { class: 'folder-row' + (folded ? ' folded' : ''), 'aria-expanded': String(!folded), onclick: () => foldFolder(folder, !folded) },
+        icon('chevron', 'fold'), icon('folder', 'folder-icon'), h('span', {}, folder), h('small', {}, String(sprites.length)));
+
+    return [head, ...rows];
+}
+
+function foldFolder(folder, folded) {
+    if (folded) {
+        state.folded.add(folder);
+    } else {
+        state.folded.delete(folder);
+    }
+    renderList();
 }
 
 function showPage(step) {
@@ -724,6 +1127,11 @@ function showPage(step) {
 
 function renderTabs() {
     const pages = state.result ? state.result.pages : [];
+    if (!pages.length) {
+        $('#page-tabs').replaceChildren(h('span', { class: 'tabs-empty' }, 'No pages yet'));
+        return;
+    }
+
     $('#page-tabs').replaceChildren(...pages.map((page, idx) => h('button', {
         class: idx === state.page ? 'active' : '',
         onclick: () => {
@@ -739,7 +1147,7 @@ function fitZoom() {
         return;
     }
     const viewport = $('#viewport');
-    const fit = Math.min((viewport.clientWidth - 48) / page.width, (viewport.clientHeight - 48) / page.height);
+    const fit = Math.min((viewport.clientWidth - 56) / page.width, (viewport.clientHeight - 114) / page.height);
     state.zoom = Math.max(0.05, Math.min(4, fit));
 }
 
@@ -763,9 +1171,11 @@ function renderPreview() {
     const page = state.result && state.result.pages[state.page];
     const wrap = $('#canvas-wrap');
     $('#drop-hint').hidden = Boolean(source);
-    $('#drop-title').textContent = state.error ? 'Couldn\'t pack these sprites' : 'No sprites loaded';
-    $('#drop-error').textContent = state.error;
+    $('#drop-error-text').textContent = state.error;
     $('#drop-error').hidden = !state.error;
+    $('#drop-zone').hidden = Boolean(state.error);
+    $('#engine-section').hidden = Boolean(state.error);
+    $('#toolbar').hidden = !source;
     wrap.hidden = !source;
     $('#viewport').className = 'viewport bg-' + state.view.background;
     if (!source) {
@@ -812,7 +1222,7 @@ function drawVisible() {
     ctx.imageSmoothingEnabled = zoom < 1;
     ctx.setTransform(dpr * zoom, 0, 0, dpr * zoom, -area.x * dpr, -area.y * dpr);
     ctx.drawImage(source, 0, 0);
-    if (state.view.outlines || filterText()) {
+    if (state.view.outlines || filterText() || pickedSprites().length > 1) {
         ctx.setTransform(dpr, 0, 0, dpr, -area.x * dpr, -area.y * dpr);
         drawOutlines(ctx, page, zoom, area);
     }
@@ -834,8 +1244,9 @@ function queueDraw() {
 
 function drawOutlines(ctx, page, zoom, area) {
     const hits = new Set(filterText() ? filteredSprites().map((sprite) => sprite.id) : []);
+    const several = pickedSprites();
+    const picked = new Set(several.length > 1 ? several.map((sprite) => sprite.id) : []);
     ctx.lineWidth = 1;
-    ctx.fillStyle = 'rgba(70, 150, 255, 0.3)';
     for (const frame of page.frames) {
         const { width, height } = placedSize(frame);
         const x = Math.round(frame.x * zoom);
@@ -848,15 +1259,18 @@ function drawOutlines(ctx, page, zoom, area) {
         }
 
         const hit = frame.ids.some((id) => hits.has(id));
-        if(!hit && !state.view.outlines) {
+        const isPicked = frame.ids.some((id) => picked.has(id));
+        if(!hit && !isPicked && !state.view.outlines) {
             continue;
         }
 
-        if(hit) {
+        if(hit || isPicked) {
+            ctx.fillStyle = isPicked ? 'rgba(68, 128, 245, 0.16)' : 'rgba(245, 166, 35, 0.35)';
             ctx.fillRect(x, y, w, h);
         }
 
-        ctx.strokeStyle = hit ? 'rgb(70, 150, 255)' : 'rgba(240, 166, 60, 0.75)';
+        ctx.lineWidth = isPicked ? 2 : 1;
+        ctx.strokeStyle = hit ? 'rgb(245, 166, 35)' : 'rgba(68, 128, 245, 0.7)';
         ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
     }
 }
@@ -866,7 +1280,24 @@ function renderSettingsCode() {
     if (!code) {
         return;
     }
-    code.textContent = state.result ? loaderCode(state.result.pages, state.settings) : '// add some sprites first';
+    const pages = state.result ? state.result.pages : [];
+    code.textContent = pages.length ? loaderCode(pages, state.settings) : '// add some sprites first';
+    renderFiles(pages);
+}
+
+// building the data files again on every change is slow with lots of sprites, so only while it's on screen
+function renderFiles(pages) {
+    if (state.tab !== 'code') {
+        return;
+    }
+
+    const images = pages.map((_, idx) => ({ name: imageName(state.settings, idx, pages.length), type: 'image' }));
+    const data = pages.length ? dataFiles(pages, state.settings).map(({ name }) => ({ name, type: 'file' })) : [];
+    const files = [...data, ...images];
+    const shown = files.slice(0, 12).map(({ name, type }) => h('li', {}, icon(type, type), name));
+    const more = files.length > 12 ? h('li', { class: 'hint' }, `and ${files.length - 12} more`) : null;
+    $('#export-files').hidden = !files.length;
+    $('#file-list').replaceChildren(...[...shown, more].filter(Boolean));
 }
 
 function renderStatus() {
@@ -875,7 +1306,7 @@ function renderStatus() {
         return;
     }
     if (!state.result) {
-        setStatus('');
+        setStatus('PNG, JPEG, GIF, WebP, BMP and AVIF images all work');
         return;
     }
     const stat = state.result.stats;
@@ -883,7 +1314,7 @@ function renderStatus() {
     const parts = [
         `${stat.sprites} sprites`,
         stat.duplicates ? `${stat.duplicates} duplicate${stat.duplicates === 1 ? '' : 's'} stored once` : null,
-        `${formatBytes(stat.sourcePixels)} in → ${formatBytes(stat.pixels)} out`,
+        savedText(stat),
         `packed in ${state.result.ms} ms`,
         clashes.length ? `name clash: ${clashes.slice(0, 3).join(', ')}${clashes.length > 3 ? '…' : ''} (turn on "Keep folders")` : null,
     ];
@@ -913,7 +1344,7 @@ function frameAt(event) {
     return page.frames.find((frame) => x >= frame.x && y >= frame.y && x < frame.x + placedSize(frame).width && y < frame.y + placedSize(frame).height) || null;
 }
 
-function placeBox(frame) {
+function placeBox(frame, name = '') {
     const box = $('#hover-box');
     const page = state.result && state.result.pages[state.page];
     box.hidden = !frame || !page;
@@ -926,6 +1357,11 @@ function placeBox(frame) {
     box.style.top = frame.y * scale + 'px';
     box.style.width = size.width * scale + 'px';
     box.style.height = size.height * scale + 'px';
+
+    // on the right half it grows to the left, or it would make the page scroll
+    const isRight = frame.x + size.width / 2 > page.width / 2;
+    $('#hover-label').classList.toggle('right', isRight);
+    $('#hover-label').replaceChildren(name || frame.names[0], h('small', {}, `${size.width}×${size.height}`));
 }
 
 function describe(frame, id) {
@@ -948,24 +1384,61 @@ function onHover(event) {
     showSelected();
 }
 
+function setTab(tab) {
+    state.tab = tab;
+    for (const button of document.querySelectorAll('#inspector-tabs button')) {
+        button.classList.toggle('active', button.dataset.tab === tab);
+        button.setAttribute('aria-pressed', String(button.dataset.tab === tab));
+    }
+    for (const pane of document.querySelectorAll('.pane')) {
+        pane.hidden = pane.dataset.pane !== tab;
+    }
+    playAnimation();
+    renderSettingsCode();
+}
+
+function unselect() {
+    state.selected = null;
+    document.querySelectorAll('.sprite-row.selected').forEach((row) => row.classList.remove('selected'));
+    placeBox(null);
+    queueDraw();
+    renderSpritePanel();
+    renderStatus();
+    if (state.tab === 'sprite') {
+        setTab('atlas');
+    }
+}
+
 function selectSprite(id) {
+    const hadMore = state.picked.size > 1;
     state.selected = id;
+    state.picked = new Set([id]);
+    if (hadMore) {
+        queueDraw();
+    }
+    if (state.tab === 'atlas') {
+        setTab('sprite');
+    }
+    const sprite = state.sprites.find((item) => item.id === id);
+    if (sprite && state.folded.has(folderOf(sprite))) {
+        foldFolder(folderOf(sprite), false);
+    }
     const frame = framesBySprite().get(id);
     if (frame && frame.page !== state.page) {
         state.page = frame.page;
         renderTabs();
+        renderStats();
         renderPreview();
     }
-    for (const row of document.querySelectorAll('.sprite-row')) {
-        row.classList.toggle('selected', Number(row.dataset.id) === id);
-    }
+    markRows();
     showSelected();
     renderSpritePanel();
 }
 
 function showSelected() {
     const frame = state.selected ? framesBySprite().get(state.selected) : null;
-    placeBox(frame && frame.page === state.page ? frame : null);
+    const member = frame && frame.members.find((item) => item.id === state.selected);
+    placeBox(frame && frame.page === state.page ? frame : null, member ? member.name : '');
     if (frame) {
         setStatus(describe(frame, state.selected));
     }
@@ -1054,29 +1527,97 @@ function onCanvasClick(event) {
     if (!frame) {
         return;
     }
-    selectSprite(frame.sprite.id);
+    pickSprite(frame.sprite.id, event);
     document.querySelector(`.sprite-row[data-id="${frame.sprite.id}"]`)?.scrollIntoView({ block: 'nearest' });
 }
 
-function update(key, value) {
-    state.settings = { ...state.settings, [key]: value };
+// every setting has a name on screen, use that for undo
+function settingLabel(key) {
+    const named = GROUPS.flatMap((group) => [
+        ...group.fields.flatMap((field) => (field.keys || [field.key]).map((item) => [item, field.label])),
+        ...(group.toggles || []),
+    ]).find(([item]) => item === key);
+
+    return named ? named[1].toLowerCase() : 'sprite settings';
+}
+
+function changeSettings(next, label) {
+    const change = settingsChange(state.settings, next);
+    state.settings = next;
     store.set(SETTINGS_KEY, state.settings);
-    if(key === 'format' || key === 'imageType') {
+    remember(label, { settings: change });
+}
+
+function update(key, value) {
+    changeSettings({ ...state.settings, [key]: value }, `the ${settingLabel(key)} change`);
+    if(key === 'format' || key === 'imageType' || key === 'source') {
         renderSettings();
     }
 
+    renderPresets();
     repack();
 }
 
-function resetSettings() {
-    if(!confirm('Put every setting back to its default? The atlas name and linked folder stay.')) {
+async function resetSettings() {
+    const before = opened;
+    const sure = await ask('Reset every setting?', 'Everything goes back to its default. The atlas name and linked folder stay.', 'Reset');
+    if(!sure || opened !== before) {
         return;
     }
 
-    state.settings = { ...DEFAULTS, name: state.settings.name, source: state.settings.source, spriteSettings: state.settings.spriteSettings, origins: state.settings.origins };
-    store.set(SETTINGS_KEY, state.settings);
+    const { name, source, spriteSettings, origins } = state.settings;
+    changeSettings({ ...DEFAULTS, name, source, spriteSettings, origins }, 'the settings reset');
     renderSettings();
     repack();
+}
+
+const PRESETS = [
+    { label: 'Pixel art', icon: 'pixel', title: 'Hard edges stay crisp, and tiles don\'t get seams', settings: { scaleMode: 'fast', extrude: 1, padding: 2, bleed: false, pot: false, multipleOf4: false, halfSize: false } },
+    { label: 'Smooth art', icon: 'smooth', title: 'Painted or vector art, without dark outlines when it\'s scaled', settings: { scaleMode: 'smooth', extrude: 0, padding: 2, bleed: true, pot: false, multipleOf4: false, halfSize: false } },
+    { label: 'Mobile', icon: 'phone', title: 'Page sizes that phones can compress, plus a half size copy', settings: { scaleMode: 'smooth', extrude: 0, padding: 2, bleed: true, pot: true, multipleOf4: true, halfSize: true } },
+];
+
+function applySettings(changes, label) {
+    changeSettings({ ...state.settings, ...changes }, label);
+    renderSettings();
+    repack();
+}
+
+function usesPreset(preset) {
+    return Object.entries(preset.settings).every(([key, value]) => state.settings[key] === value);
+}
+
+function renderPresets() {
+    const box = $('#presets');
+    if (!box) {
+        return;
+    }
+
+    box.replaceChildren(...PRESETS.map((preset) => h('button', {
+        class: 'preset' + (usesPreset(preset) ? ' active' : ''),
+        title: preset.title,
+        'aria-pressed': String(usesPreset(preset)),
+        onclick: () => applySettings(preset.settings, `the ${preset.label.toLowerCase()} setup`),
+    }, icon(preset.icon), preset.label)));
+}
+
+const ENGINES = [
+    { format: 'phaser3', name: 'Phaser 3', about: 'One file for every page', file: '.json', color: 'violet' },
+    { format: 'pixi', name: 'Pixi.js', about: 'Animations included', file: '.json', color: 'pink' },
+    { format: 'godot', name: 'Godot 4', about: 'A file for each sprite', file: '.tres', color: 'blue' },
+    { format: 'unity', name: 'Unity', about: 'With the free importer', file: '.tpsheet', color: 'teal' },
+    { format: 'spine', name: 'Spine, libGDX', about: 'Rotated frames work too', file: '.atlas', color: 'amber' },
+    { format: 'css', name: 'Websites', about: 'A class for each sprite', file: '.css', color: 'green' },
+];
+
+function renderEngines() {
+    $('#engines').replaceChildren(...ENGINES.map((engine) => h('button', {
+        class: 'engine' + (state.settings.format === engine.format ? ' active' : ''),
+        'aria-pressed': String(state.settings.format === engine.format),
+        onclick: () => update('format', engine.format),
+    },
+    h('span', { class: 'engine-text' }, h('b', {}, engine.name), h('small', {}, engine.about)),
+    h('span', { class: 'engine-file', style: `--color: var(--${engine.color})` }, engine.file))));
 }
 
 function numberInput(key, min, max) {
@@ -1088,6 +1629,29 @@ function numberInput(key, min, max) {
     });
 
     return input;
+}
+
+function paintRange(range) {
+    const part = (range.value - range.min) / (range.max - range.min);
+    range.style.setProperty('--part', `${part * 100}%`);
+}
+
+function sliderInput({ key, label, min, max }) {
+    const number = numberInput(key, min, max);
+    const range = h('input', { type: 'range', min, max, 'aria-label': label });
+    range.value = state.settings[key];
+    paintRange(range);
+    range.addEventListener('input', () => {
+        number.value = range.value;
+        paintRange(range);
+        update(key, Number(range.value));
+    });
+    number.addEventListener('change', () => {
+        range.value = number.value;
+        paintRange(range);
+    });
+
+    return h('div', { class: 'slider' }, range, number);
 }
 
 const CONTROLS = {
@@ -1106,7 +1670,7 @@ const CONTROLS = {
 
         return input;
     },
-    number: (field) => numberInput(field.key, field.min, field.max),
+    number: (field) => sliderInput(field),
     select(field) {
         const input = h('select', {}, field.options.map(([value, label]) => h('option', { value: String(value) }, label)));
         input.value = String(state.settings[field.key]);
@@ -1122,24 +1686,24 @@ function toggle(key, label, title) {
     input.checked = Boolean(state.settings[key]);
     input.addEventListener('change', () => update(key, input.checked));
 
-    return h('label', { class: 'check', title }, input, label);
+    return h('label', { class: 'check', title }, h('span', {}, label), input);
 }
 
 const GROUPS = [
-    { title: 'Output', fields: [
+    { title: 'Output', icon: 'file', color: 'blue', fields: [
         { key: 'name', label: 'Name', type: 'text' },
         { key: 'format', label: 'Data format', type: 'select', options: Object.entries(FORMATS).map(([key, format]) => [key, format.label]) },
         { key: 'imageType', label: 'Image format', type: 'select', options: Object.entries(IMAGE_TYPES).map(([key, type]) => [key, type.label]) },
         { key: 'quality', label: 'Quality', type: 'number', min: 1, max: 100, when: (settings) => imageType(settings).lossy },
     ], toggles: [
-        ['prettyJson', 'Readable JSON (indented)'],
+        ['prettyJson', 'Readable JSON'],
         ['premultiply', 'Premultiply alpha', 'For Spine and engines that want premultiplied textures. Phaser does this by itself, so leave it off there'],
-        ['halfSize', 'Also export a half size copy (@0.5x)', 'Packs everything again at half the scale into name@0.5x files, for phones and low-res screens'],
+        ['halfSize', 'Half size copy (@0.5x)', 'Packs everything again at half the scale into name@0.5x files, for phones and low-res screens'],
     ] },
-    { title: 'Size', fields: [
+    { title: 'Size', icon: 'size', color: 'green', fields: [
         { keys: ['maxWidth', 'maxHeight'], label: 'Max page', type: 'size' },
     ], toggles: [['pot', 'Power of two sizes', 'Pages are 256, 512, 1024 … wide and high'], ['square', 'Square pages'], ['multipleOf4', 'Multiple of 4 sizes', 'Page width and height divide by 4, which compressed GPU formats like ETC2, DXT and ASTC need'], ['fixed', 'Fixed page size', 'Every page comes out exactly at the max page size instead of shrinking to fit']] },
-    { title: 'Layout', fields: [
+    { title: 'Layout', icon: 'layout', color: 'violet', fields: [
         { key: 'heuristic', label: 'Algorithm', type: 'select', options: [['auto', 'Best of all (slower)'], ...Object.entries(HEURISTICS)] },
         { key: 'padding', label: 'Padding', type: 'number', min: 0, max: 64 },
         { key: 'border', label: 'Border', type: 'number', min: 0, max: 64 },
@@ -1147,7 +1711,7 @@ const GROUPS = [
     ], toggles: [
         ['rotate', 'Allow rotation', 'Turns sprites 90° when that packs tighter. Only for formats whose engine draws rotated frames: Pixi and Spine / libGDX', (settings) => canRotate(settings.format)],
     ], hint: 'Padding is space between sprites, border is space at the page edge. Extrude repeats edge pixels outward to stop seams on tiles.' },
-    { title: 'Sprites', fields: [
+    { title: 'Sprites', icon: 'image', color: 'amber', fields: [
         { key: 'scale', label: 'Scale', type: 'select', numeric: true, options: [[1, '100%'], [0.75, '75%'], [0.5, '50%'], [0.25, '25%']] },
         { key: 'scaleMode', label: 'Scale mode', type: 'select', options: [['smooth', 'Smooth'], ['fast', 'Fast (pixel art)']] },
         { key: 'trimMode', label: 'Trim mode', type: 'select', options: [['trim', 'Trim (keep offsets)'], ['crop', 'Crop (drop offsets)']] },
@@ -1159,21 +1723,25 @@ const GROUPS = [
         ['trim', 'Trim transparent edges', 'Phaser puts the offsets back, so trimmed sprites still line up'],
         ['dedupe', 'Store identical sprites once'],
         ['bleed', 'Reduce border artifacts', 'Clear pixels around each sprite take its edge colour, so smoothed or scaled sprites don\'t get dark outlines'],
-        ['keepFolders', 'Keep folder names (hero/run_01)'],
-        ['stripExtension', 'Drop file extensions from names'],
+        ['keepFolders', 'Keep folder names'],
+        ['stripExtension', 'Drop file extensions'],
     ], hint: 'Crop drops the empty space for good, the frame becomes the trimmed size. Trim margin keeps that many clear pixels around each trimmed sprite. Ignore takes file patterns like *_old.png or temp/**, separated by commas.' },
-    { title: 'Linked folder', fields: [
+    { title: 'Linked folder', icon: 'link', color: 'teal', fields: [
         { key: 'source', label: 'Folder', type: 'path', placeholder: '/home/you/game/art' },
     ], hint: 'Optional. The atlas follows this folder: new, edited and deleted images show up by themselves. Without one, the project\'s own sprites/ folder is watched.' },
 ];
 
-function section(title, ...body) {
-    const node = h('div', { class: 'group' + (state.view.closed.includes(title) ? ' closed' : '') });
-    const head = h('button', { class: 'group-head', onclick: () => {
-        node.classList.toggle('closed');
-        state.view.closed = node.classList.contains('closed') ? [...state.view.closed, title] : state.view.closed.filter((item) => item !== title);
+function section({ title, icon: name, color }, ...body) {
+    const closed = state.view.closed.includes(title);
+    const node = h('div', { class: 'group' + (closed ? ' closed' : '') });
+    const mark = icon(name);
+    mark.style.color = `var(--${color})`;
+    const head = h('button', { class: 'group-head', 'aria-expanded': String(!closed), onclick: () => {
+        const isClosed = node.classList.toggle('closed');
+        head.setAttribute('aria-expanded', String(!isClosed));
+        state.view.closed = isClosed ? [...state.view.closed, title] : state.view.closed.filter((item) => item !== title);
         store.set(VIEW_KEY, state.view);
-    } }, title);
+    } }, mark, title, icon('chevron', 'fold'));
     node.append(head, h('div', { class: 'group-body' }, ...body));
 
     return node;
@@ -1183,16 +1751,16 @@ function fieldRow(label, control) {
     return h('div', { class: 'field' }, h('label', {}, label), control);
 }
 
-// --- animation preview: numbered frames like run_01, run_02 play in the settings panel ---
+// --- animation preview: numbered frames like run_01, run_02 play in the Animation tab ---
 
-const anim = { key: '', timer: null };
+const anim = { key: '', timer: null, paused: false, frame: 0 };
 
 function seqKey(seq) {
     return seq.prefix + '|' + seq.suffix;
 }
 
 function seqLabel(seq) {
-    return `${sequenceName(seq) || 'frames'}${seq.suffix} (${seq.count})`;
+    return `${sequenceName(seq) || 'frames'}${seq.suffix}`;
 }
 
 function animBox(frame) {
@@ -1248,18 +1816,68 @@ function playAnimation() {
     clearTimeout(anim.timer);
     const canvas = $('#anim-canvas');
     const seq = animSequences().find((item) => seqKey(item) === anim.key);
-    if(!canvas || !seq) {
+    // no size to draw at while the tab is hidden, opening it starts this again
+    if(!canvas || !seq || !canvas.clientWidth) {
         return;
     }
 
     const step = 1000 / (state.settings.animFps || 12);
-    drawAnimFrame(canvas, seq, Math.floor(performance.now() / step));
-    anim.timer = setTimeout(playAnimation, step);
+    if(!anim.paused) {
+        anim.frame = Math.floor(performance.now() / step) % seq.names.length;
+        anim.timer = setTimeout(playAnimation, step);
+    }
+
+    anim.frame = Math.min(anim.frame, seq.names.length - 1);
+    drawAnimFrame(canvas, seq, anim.frame);
+    renderAnimBar(seq);
+}
+
+function renderAnimBar(seq) {
+    const range = $('#anim-frame');
+    range.max = seq.names.length - 1;
+    range.value = anim.frame;
+    paintRange(range);
+    $('#anim-count').textContent = `${anim.frame + 1} / ${seq.names.length}`;
+}
+
+function setPaused(paused) {
+    anim.paused = paused;
+    const label = paused ? 'Play' : 'Pause';
+    $('#anim-play').replaceChildren(icon(paused ? 'play' : 'pause'));
+    $('#anim-play').title = label;
+    $('#anim-play').setAttribute('aria-label', label);
+    playAnimation();
+}
+
+function animBar() {
+    const range = h('input', { type: 'range', min: 0, max: 1, id: 'anim-frame', 'aria-label': 'Frame' });
+    range.addEventListener('input', () => {
+        anim.frame = Number(range.value);
+        setPaused(true);
+    });
+
+    return h('div', { class: 'anim-bar' },
+        h('button', { class: 'button square', id: 'anim-play', onclick: () => setPaused(!anim.paused) }, icon('pause')),
+        range,
+        h('span', { id: 'anim-count' }));
+}
+
+function animItem(seq) {
+    const key = seqKey(seq);
+
+    return h('button', {
+        class: 'anim-item' + (key === anim.key ? ' active' : ''),
+        'aria-pressed': String(key === anim.key),
+        onclick: () => {
+            anim.key = key;
+            renderAnimations();
+        },
+    }, h('span', {}, seqLabel(seq)), h('span', {}, `${seq.count} frames`));
 }
 
 function renderAnimations() {
-    const select = $('#anim-select');
-    if(!select) {
+    const box = $('#anim-list');
+    if(!box) {
         return;
     }
 
@@ -1270,8 +1888,7 @@ function renderAnimations() {
         anim.key = list.length ? seqKey(list[0]) : '';
     }
 
-    select.replaceChildren(...list.map((seq) => h('option', { value: seqKey(seq) }, seqLabel(seq))));
-    select.value = anim.key;
+    box.replaceChildren(...list.map(animItem));
     playAnimation();
 }
 
@@ -1286,18 +1903,20 @@ function setAnimFps(input) {
     playAnimation();
 }
 
-function animSection() {
-    const select = h('select', { id: 'anim-select' });
-    select.addEventListener('change', () => {
-        anim.key = select.value;
-        playAnimation();
-    });
-    const fps = h('input', { type: 'number', min: 1, max: 60, value: state.settings.animFps || 12 });
+function renderAnimPanel() {
+    const fps = h('input', { type: 'number', min: 1, max: 60, value: state.settings.animFps || 12, 'aria-label': 'Frame rate' });
     fps.addEventListener('change', () => setAnimFps(fps));
-
-    return section('Animation preview',
-        h('div', { class: 'anim-box', id: 'anim-box' }, fieldRow('Animation', select), fieldRow('Frame rate', fps), h('canvas', { class: 'anim-canvas', id: 'anim-canvas' })),
-        h('p', { class: 'hint', id: 'anim-empty' }, 'Numbered sprites like run_01, run_02 show up here, ready to play.'));
+    anim.paused = false;
+    $('#anim-panel').replaceChildren(
+        h('div', { class: 'pane-body', id: 'anim-box' },
+            h('canvas', { class: 'anim-canvas', id: 'anim-canvas' }),
+            animBar(),
+            fieldRow('Frame rate', fps),
+            h('div', { class: 'anim-list', id: 'anim-list' }),
+            h('p', { class: 'hint' }, 'The Phaser and Pixi exports use this frame rate too.')),
+        h('div', { class: 'pane-body', id: 'anim-empty' },
+            h('h3', { class: 'sprite-title' }, 'No animations yet'),
+            h('p', { class: 'hint' }, 'Sprites with numbered names, like run_01 and run_02, are found by themselves and play here.')));
 }
 
 function setSpriteSetting(path, key, value) {
@@ -1323,45 +1942,472 @@ function sliceInputs(sprite, per) {
         input.addEventListener('change', () => setSpriteSetting(sprite.path, 'slice', readSlice(inputs)));
     }
 
-    return h('div', { class: 'quad' }, inputs);
+    const names = SIDES.map((side) => h('label', {}, side[0].toUpperCase() + side.slice(1)));
+
+    return h('div', { class: 'quad' }, inputs, names);
+}
+
+const PREVIEW = { width: 292, height: 190, pad: 18 };
+
+// the sprite with its pivot point and 9-slice borders drawn on top
+function drawSpritePreview(sprite) {
+    const canvas = $('#sprite-preview');
+    const dpr = window.devicePixelRatio || 1;
+    const fit = Math.min((PREVIEW.width - PREVIEW.pad * 2) / sprite.width, (PREVIEW.height - PREVIEW.pad * 2) / sprite.height, 8);
+    const ratio = fit >= 1 ? Math.floor(fit) : fit;
+    const box = { w: sprite.width * ratio, h: sprite.height * ratio };
+    box.x = Math.round((PREVIEW.width - box.w) / 2);
+    box.y = Math.round((PREVIEW.height - box.h) / 2);
+    canvas.width = PREVIEW.width * dpr;
+    canvas.height = PREVIEW.height * dpr;
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+    ctx.imageSmoothingEnabled = ratio < 1;
+    ctx.drawImage(sprite.source, box.x, box.y, box.w, box.h);
+    const slice = sliceOf(spriteSettingsOf(state.settings, sprite.path));
+    drawSliceGuides(ctx, box, ratio, slice);
+    drawStretched(sprite, slice);
+    drawPivot(ctx, box, sprite);
+}
+
+function drawSliceGuides(ctx, box, ratio, slice) {
+    if(!slice) {
+        return;
+    }
+
+    const lines = [
+        [box.x + slice.left * ratio, box.y, 0, box.h],
+        [box.x + box.w - slice.right * ratio, box.y, 0, box.h],
+        [box.x, box.y + slice.top * ratio, box.w, 0],
+        [box.x, box.y + box.h - slice.bottom * ratio, box.w, 0],
+    ];
+    ctx.strokeStyle = '#4480f5';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([5, 3]);
+    for(const [x, y, w, h] of lines) {
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.lineTo(x + w, y + h);
+        ctx.stroke();
+    }
+    ctx.setLineDash([]);
+}
+
+// the same nine parts an engine draws: corners keep their size, the rest stretches
+function drawStretched(sprite, slice) {
+    const fits = slice && slice.left + slice.right < sprite.width && slice.top + slice.bottom < sprite.height;
+    $('#stretch').hidden = !fits;
+    if(!fits) {
+        return;
+    }
+
+    const size = { width: PREVIEW.width, height: 92 };
+    const dpr = window.devicePixelRatio || 1;
+    const ratio = Math.min(1, size.width / 2 / (slice.left + slice.right + 1), size.height / 1.4 / (slice.top + slice.bottom + 1));
+    const canvas = $('#stretch-canvas');
+    canvas.width = size.width * dpr;
+    canvas.height = size.height * dpr;
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+    ctx.imageSmoothingEnabled = state.settings.scaleMode !== 'fast';
+    const columns = stretchParts(sprite.width, slice.left, slice.right, size.width, ratio);
+    const rows = stretchParts(sprite.height, slice.top, slice.bottom, size.height, ratio);
+    for(const row of rows) {
+        for(const column of columns) {
+            ctx.drawImage(sprite.source, column.from, row.from, column.length, row.length, column.to, row.to, column.size, row.size);
+        }
+    }
+}
+
+function stretchParts(length, before, after, size, ratio) {
+    const start = Math.round(before * ratio);
+    const end = Math.round(after * ratio);
+    const parts = [
+        { from: 0, length: before, to: 0, size: start },
+        { from: before, length: length - before - after, to: start, size: size - start - end },
+        { from: length - after, length: after, to: size - end, size: end },
+    ];
+
+    return parts.filter((part) => part.length > 0 && part.size > 0);
+}
+
+function drawPivot(ctx, box, sprite) {
+    const pivot = pivotOf(state.settings, sprite.path);
+    if(!pivot) {
+        return;
+    }
+
+    // cropped frames are only as big as what's left after trimming
+    const { trim, sourceW, sourceH } = prepareFor(sprite, state.settings);
+    const area = state.settings.trimMode === 'crop' ? trim : { x: 0, y: 0, width: sourceW, height: sourceH };
+    const x = box.x + (area.x + area.width * pivot.x) / sourceW * box.w;
+    const y = box.y + (area.y + area.height * pivot.y) / sourceH * box.h;
+    ctx.beginPath();
+    ctx.arc(x, y, 5, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#4480f5';
+    ctx.stroke();
+}
+
+const LINKED_TIP = 'Not with a linked folder, the sprites always match the files in it';
+
+// a name someone typed, as a path that's safe to save
+function cleanPath(text) {
+    return text.replace(/\\/g, '/').split('/').map((part) => part.trim().replace(/^\.+/, '').replace(/[<>:"|?*\u0000-\u001f]/g, '_')).filter(Boolean).join('/');
+}
+
+function splitExtension(path) {
+    const [ext] = /\.[^./]+$/.exec(path) || [''];
+
+    return { base: path.slice(0, path.length - ext.length), ext };
+}
+
+function pathTaken(path, except = null) {
+    const wanted = path.toLowerCase();
+    const isSprite = state.sprites.some((sprite) => sprite !== except && sprite.path.toLowerCase() === wanted);
+
+    return isSprite || [...state.unreadable].some((item) => item.toLowerCase() === wanted);
+}
+
+function startSpriteRename(sprite) {
+    const button = $('#sprite-rename');
+    const { base, ext } = splitExtension(sprite.path);
+    const input = h('input', { class: 'rename', value: base, spellcheck: 'false', 'aria-label': 'Sprite name' });
+    let isDone = false;
+    const finish = (keep) => {
+        if(isDone) {
+            return;
+        }
+
+        isDone = true;
+        input.replaceWith(button);
+        const wanted = cleanPath(input.value);
+        const name = wanted.toLowerCase().endsWith(ext.toLowerCase()) ? wanted.slice(0, wanted.length - ext.length) : wanted;
+        if(keep && name && name !== base) {
+            renameSprite(sprite, name + ext);
+        }
+    };
+    input.addEventListener('keydown', (event) => {
+        if(event.key === 'Enter' || event.key === 'Escape') {
+            event.stopPropagation();
+            finish(event.key === 'Enter');
+        }
+    });
+    input.addEventListener('blur', () => finish(true));
+    button.replaceWith(input);
+    input.focus();
+    input.setSelectionRange(base.lastIndexOf('/') + 1, base.length);
+}
+
+function renameSprite(old, path) {
+    if(!state.sprites.includes(old)) {
+        return;
+    }
+    // on Mac and Windows both names are the same file, so there's nothing to rename it to
+    if(path.toLowerCase() === old.path.toLowerCase()) {
+        toast('Change more than the capitals, they count as the same file name', { error: true });
+        return;
+    }
+    if(pathTaken(path, old)) {
+        toast(`There's already a sprite called ${path}`, { error: true });
+        return;
+    }
+
+    const before = state.settings;
+    const sprite = { ...old, path, file: path.split('/').pop() };
+    const own = before.spriteSettings && before.spriteSettings[old.path];
+    const origin = before.origins && before.origins[old.path];
+    const next = { ...before };
+    if(own) {
+        next.spriteSettings = { ...before.spriteSettings, [path]: own };
+    }
+    if(origin) {
+        next.origins = { ...before.origins, [path]: origin };
+    }
+    state.settings = next;
+    store.set(SETTINGS_KEY, state.settings);
+    swapSprites([old], [sprite]);
+    remember('the new name', { gone: [old], added: [sprite], settings: settingsChange(before, next) });
+    repack();
+}
+
+// --- splitting a sprite sheet ---
+
+const split = { sprite: null, cells: [], frames: [] };
+const SPLIT_MAX = 2000;
+
+function splitNumber(id, min) {
+    return Math.max(min, Math.round(Number($(id).value) || 0));
+}
+
+function openSplit(sprite) {
+    const cell = guessCell(sprite.image);
+    split.sprite = sprite;
+    $('#split-name').value = splitExtension(sprite.path).base;
+    $('#split-width').value = cell.width;
+    $('#split-height').value = cell.height;
+    $('#split-margin').value = 0;
+    $('#split-spacing').value = 0;
+    $('#split-skip').checked = true;
+    $('#split').showModal();
+    renderSplit();
+    $('#split-width').focus();
+}
+
+function renderSplit() {
+    const { image } = split.sprite;
+    const all = cellsOf(image, {
+        width: splitNumber('#split-width', 0),
+        height: splitNumber('#split-height', 0),
+        margin: splitNumber('#split-margin', 0),
+        spacing: splitNumber('#split-spacing', 0),
+    });
+    const tooMany = all.length > SPLIT_MAX;
+    split.cells = tooMany ? [] : all;
+    split.frames = split.cells.filter((cell) => !$('#split-skip').checked || !isEmpty(image, cell));
+    drawSplit();
+
+    const count = split.frames.length;
+    const skipped = split.cells.length - count;
+    const left = skipped ? `, ${skipped} empty one${skipped === 1 ? '' : 's'} left out` : '';
+    let info = `${image.width}×${image.height} image, ${split.cells.length} frames${left}. They replace the sheet in the list, and you can undo it.`;
+    if(tooMany) {
+        info = `That makes ${all.length} frames, the most is ${SPLIT_MAX}. Try a bigger size.`;
+    } else if(!count) {
+        info = `No frame fits. The image is ${image.width}×${image.height}.`;
+    }
+    $('#split-info').textContent = info;
+    $('#split-ok').disabled = count < 1 || (count === 1 && split.cells.length === 1);
+    $('#split-ok').textContent = count > 1 ? `Split into ${count} sprites` : 'Split';
+}
+
+function drawSplit() {
+    const { sprite, frames } = split;
+    const dpr = window.devicePixelRatio || 1;
+    const fit = Math.min(460 / sprite.width, 380 / sprite.height, 6);
+    const ratio = fit >= 1 ? Math.floor(fit) : fit;
+    const canvas = $('#split-canvas');
+    const width = Math.max(1, Math.round(sprite.width * ratio));
+    const height = Math.max(1, Math.round(sprite.height * ratio));
+    canvas.width = width * dpr;
+    canvas.height = height * dpr;
+    canvas.style.width = `${width}px`;
+    const ctx = canvas.getContext('2d');
+    ctx.scale(dpr, dpr);
+    ctx.imageSmoothingEnabled = ratio < 1;
+    ctx.globalAlpha = 0.3;
+    ctx.drawImage(sprite.source, 0, 0, width, height);
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = '#4480f5';
+    ctx.lineWidth = 1;
+    for(const cell of frames) {
+        const x = cell.x * ratio;
+        const y = cell.y * ratio;
+        const w = cell.width * ratio;
+        const h = cell.height * ratio;
+        ctx.clearRect(x, y, w, h);
+        ctx.drawImage(sprite.source, cell.x, cell.y, cell.width, cell.height, x, y, w, h);
+        ctx.strokeRect(x + 0.5, y + 0.5, Math.max(0, w - 1), Math.max(0, h - 1));
+    }
+}
+
+function runSplit() {
+    const { sprite, frames } = split;
+    const base = cleanPath($('#split-name').value) || splitExtension(sprite.path).base;
+    $('#split').close();
+    const task = splitSheet(sprite, frames, base).catch((error) => toast(`Couldn't split it: ${error.message}`, { error: true }));
+    // opening another project waits for it, like for images being added
+    adding.add(task);
+    task.finally(() => adding.delete(task));
+}
+
+async function splitSheet(sheet, cells, base) {
+    setStatus(`Splitting into ${countText(cells.length)}…`);
+    const digits = Math.max(2, String(cells.length).length);
+    const loaded = await Promise.all(cells.map(async (cell, idx) => {
+        const path = `${base}_${String(idx + 1).padStart(digits, '0')}.png`;
+        const bytes = await encodePng(cut(sheet.image, cell));
+
+        return loadSprite(new File([bytes], path.split('/').pop(), { type: 'image/png' }), path);
+    }));
+    // edited on disk or removed while the frames were being made
+    if(!state.sprites.includes(sheet)) {
+        toast('The sheet changed meanwhile, split it again', { error: true });
+        return;
+    }
+
+    const used = new Set();
+    for(const sprite of loaded) {
+        sprite.path = freePath(sprite.path, (path) => used.has(path.toLowerCase()) || pathTaken(path, sheet));
+        used.add(sprite.path.toLowerCase());
+    }
+    swapSprites([sheet], loaded);
+    remember('the split', { gone: [sheet], added: loaded });
+    toast(`Split into ${countText(loaded.length)}`, { action: { label: 'Undo', run: undo } });
+    state.fitted = false;
+    setPicked(loaded[0].id, loaded.map((sprite) => sprite.id));
+    repack();
+}
+
+function bindSplit() {
+    for(const id of ['#split-width', '#split-height', '#split-margin', '#split-spacing', '#split-skip']) {
+        $(id).addEventListener('input', renderSplit);
+    }
+    $('#split').addEventListener('keydown', (event) => {
+        if(event.key === 'Enter' && event.target.tagName === 'INPUT' && !$('#split-ok').disabled) {
+            event.preventDefault();
+            runSplit();
+        }
+    });
+    $('#split-ok').addEventListener('click', runSplit);
+    $('#split-close').addEventListener('click', () => $('#split').close());
+    closeOnBackdrop($('#split'));
+}
+
+function pivotSelect(value, onchange) {
+    const options = [['', 'Same as the atlas'], ...Object.entries(PIVOTS).map(([key, item]) => [key, item.label])];
+    const select = h('select', { 'aria-label': 'Pivot point' }, options.map(([key, label]) => h('option', { value: key }, label)));
+    select.value = value;
+    select.addEventListener('change', () => onchange(select.value));
+
+    return select;
+}
+
+function setPivots(sprites, pivot) {
+    const all = { ...(state.settings.spriteSettings || {}) };
+    for(const { path } of sprites) {
+        all[path] = { ...(all[path] || {}), pivot };
+    }
+    update('spriteSettings', all);
+}
+
+function renderSeveral(box, sprites) {
+    const key = sprites.map((sprite) => sprite.id).join();
+    if(box.dataset.id === key) {
+        return;
+    }
+
+    box.dataset.id = key;
+    const pivots = new Set(sprites.map(({ path }) => spriteSettingsOf(state.settings, path).pivot || ''));
+    const pivot = pivotSelect('', (value) => setPivots(sprites, value));
+    if(pivots.size > 1) {
+        pivot.prepend(h('option', { value: 'mixed', disabled: true }, 'Different ones'));
+        pivot.value = 'mixed';
+    } else {
+        pivot.value = [...pivots][0];
+    }
+    const pictures = sprites.slice(0, 15).map((sprite) => {
+        const thumb = thumbOf(sprite);
+        const copy = h('canvas', { class: thumb.className });
+        copy.width = thumb.width;
+        copy.height = thumb.height;
+        copy.getContext('2d').drawImage(thumb, 0, 0);
+
+        return h('span', { class: 'sprite-thumb' }, copy);
+    });
+    const more = sprites.length - pictures.length;
+    box.replaceChildren(h('div', { class: 'pane-body' },
+        h('div', { class: 'picked-grid' }, pictures, more ? h('span', { class: 'sprite-thumb' }, `+${more}`) : null),
+        h('h3', { class: 'sprite-title' }, `${sprites.length} sprites selected`),
+        fieldRow('Pivot point', pivot),
+        h('div', { class: 'row' }, h('button', { class: 'button', onclick: removeSelected }, icon('trash'), `Remove ${sprites.length}`)),
+        h('p', { class: 'hint' }, `Hold Shift to pick everything in between, or ${MOD === '⌘' ? 'Command' : 'Ctrl'} to add one at a time.`)));
+}
+
+// where the sprite ended up changes with every pack, the inputs below it stay so typing isn't interrupted
+function renderFacts(sprite) {
+    drawSpritePreview(sprite);
+    const { trim, sourceW, sourceH } = prepareFor(sprite, state.settings);
+    const frame = framesBySprite().get(sprite.id);
+    const trimmed = trim.width !== sourceW || trim.height !== sourceH;
+    const name = frameName(sprite.path, state.settings);
+    const others = frame ? frame.names.filter((item) => item !== name) : [];
+    const facts = [
+        ['Size', `${sourceW}×${sourceH}`],
+        ['Trimmed to', trimmed ? `${trim.width}×${trim.height}` : 'Nothing to trim'],
+        ['Position', frame ? `${frame.x}, ${frame.y}${frame.rotated ? ', rotated' : ''}` : 'Not in the atlas'],
+        ['Page', frame ? `${frame.page + 1} of ${state.result.pages.length}` : null],
+        ['Same as', others.length ? others.join(', ') : null],
+    ];
+    $('#sprite-facts').replaceChildren(...facts.filter(([, value]) => value).flatMap(([label, value]) => [h('dt', {}, label), h('dd', {}, value)]));
 }
 
 function renderSpritePanel() {
     const box = $('#sprite-panel');
-    const sprite = state.sprites.find((item) => item.id === state.selected);
-    if(!box || box.dataset.id === String(sprite ? sprite.id : '')) {
+    const several = pickedSprites();
+    if(several.length > 1) {
+        renderSeveral(box, several);
         return;
     }
 
-    box.dataset.id = sprite ? sprite.id : '';
+    const sprite = several[0];
+    const key = sprite ? `${sprite.id} ${sprite.path}` : 'none';
+    if(box.dataset.id === key) {
+        if(sprite) {
+            renderFacts(sprite);
+        }
+
+        return;
+    }
+
+    box.dataset.id = key;
     if(!sprite) {
-        box.replaceChildren(h('p', { class: 'hint' }, 'Click a sprite to give it its own pivot point or 9-slice borders.'));
+        box.replaceChildren(h('div', { class: 'pane-body' },
+            h('h3', { class: 'sprite-title' }, 'No sprite selected'),
+            h('p', { class: 'hint' }, 'Click one in the list or on the page to see its details, and to give it its own pivot point or 9-slice borders.')));
         return;
     }
 
     const per = spriteSettingsOf(state.settings, sprite.path);
-    const pivot = h('select', {}, [['', 'Same as the atlas'], ...Object.entries(PIVOTS).map(([key, item]) => [key, item.label])].map(([value, label]) => h('option', { value }, label)));
-    pivot.value = per.pivot || '';
-    pivot.addEventListener('change', () => setSpriteSetting(sprite.path, 'pivot', pivot.value));
-    box.replaceChildren(
-        h('p', { class: 'sprite-panel-name' }, sprite.path),
+    const name = frameName(sprite.path, state.settings);
+    const pivot = pivotSelect(per.pivot || '', (value) => setSpriteSetting(sprite.path, 'pivot', value));
+    box.replaceChildren(h('div', { class: 'pane-body' },
+        h('canvas', { class: 'sprite-preview', id: 'sprite-preview' }),
+        h('button', { class: 'sprite-rename', id: 'sprite-rename', title: state.settings.source ? LINKED_TIP : 'Rename', disabled: Boolean(state.settings.source), onclick: () => startSpriteRename(sprite) }, h('span', {}, sprite.path), icon('pencil')),
+        h('div', { class: 'row' },
+            h('button', { class: 'button', onclick: () => copyText(name, `Copied the frame name ${name}`) }, icon('copy'), 'Copy name'),
+            h('button', { class: 'button', title: 'Zoom to this sprite (F)', onclick: focusSelected }, icon('fit'), 'Zoom to it'),
+            h('button', { class: 'button', id: 'split-open', title: state.settings.source ? LINKED_TIP : 'For a sprite sheet: cut it into one sprite for each frame', disabled: Boolean(state.settings.source), onclick: () => openSplit(sprite) }, icon('split'), 'Split into frames')),
+        h('dl', { class: 'facts', id: 'sprite-facts' }),
+        h('div', { class: 'divider' }),
         fieldRow('Pivot point', pivot),
         fieldRow('9-slice', sliceInputs(sprite, per)),
-        h('p', { class: 'hint' }, 'Left, top, right and bottom borders in pixels of the original image. Phaser\'s NineSlice reads them from the atlas by itself. 9-slice sprites never get trimmed.'));
+        h('div', { class: 'stretch', id: 'stretch', hidden: true }, h('canvas', { id: 'stretch-canvas' }), h('span', { class: 'hint' }, 'How it looks stretched')),
+        h('p', { class: 'hint' }, '9-slice keeps the borders of panels and buttons sharp when they stretch. Values are pixels of the original image. Phaser\'s NineSlice reads them by itself, and these sprites never get trimmed.')));
+    renderFacts(sprite);
+}
+
+function renderCodePanel() {
+    const code = h('pre', { class: 'code', id: 'loader-code' });
+    const copy = () => copyText(code.textContent, `${codeTitle(state.settings)} copied to the clipboard`);
+    $('#code-panel').replaceChildren(h('div', { class: 'pane-body' },
+        h('div', { class: 'pane-title' }, h('h3', {}, codeTitle(state.settings)), h('button', { class: 'button', onclick: copy }, icon('copy'), 'Copy')),
+        code,
+        h('div', { id: 'export-files' },
+            h('div', { class: 'pane-title' }, h('h3', {}, 'Files you get')),
+            h('ul', { class: 'file-list', id: 'file-list' }))));
 }
 
 function renderSettings() {
-    const groups = GROUPS.map((group) => section(group.title,
+    const groups = GROUPS.map((group) => section(group,
         group.fields.filter((field) => !field.when || field.when(state.settings)).map((field) => fieldRow(field.label, CONTROLS[field.type](field))),
         group.toggles ? h('div', { class: 'toggles' }, group.toggles.filter(([, , , when]) => !when || when(state.settings)).map(([key, label, title]) => toggle(key, label, title))) : null,
         group.hint ? h('p', { class: 'hint' }, group.hint) : null));
-    const code = h('pre', { class: 'code', id: 'loader-code' });
-    const copy = h('button', { class: 'button', onclick: () => copyText(code.textContent, `Copied the ${codeTitle(state.settings).toLowerCase()} to the clipboard`) }, 'Copy');
-    const reset = h('button', { class: 'button flat', title: 'Back to the default settings, the name and linked folder stay', onclick: resetSettings }, 'Reset settings');
-    $('#settings').replaceChildren(...groups, section('Selected sprite', h('div', { class: 'sprite-panel', id: 'sprite-panel' })), animSection(), section(codeTitle(state.settings), code,
-        h('div', { class: 'code-tools' }, copy)), h('div', { class: 'settings-foot' }, reset));
+    const reset = h('button', { class: 'button flat', title: 'Back to the default settings, the name and linked folder stay', onclick: resetSettings }, icon('reset'), 'Reset settings');
+    $('#settings').replaceChildren(
+        h('div', { class: 'presets' }, h('h3', {}, 'Quick setup'), h('div', { class: 'preset-row', id: 'presets' })),
+        ...groups,
+        h('div', { class: 'settings-foot' }, reset));
+    delete $('#sprite-panel').dataset.id;
+    renderAnimPanel();
+    renderCodePanel();
+    renderPresets();
+    renderEngines();
     renderAnimations();
     renderSpritePanel();
+    renderSettingsCode();
 }
 
 function imageBytes(image) {
@@ -1415,13 +2461,15 @@ async function outputFiles() {
     return { files: [...files, ...half.files], skipped: half.skipped };
 }
 
-function doneStatus(text, skipped) {
+function doneStatus(text, skipped, short, action) {
     if(skipped) {
         setStatus(`${text}. Skipped the half size copy: ${skipped}`, true);
+        toast(`${short}, but not the half size copy: ${skipped}`, { error: true, action });
         return;
     }
 
     setStatus(text);
+    toast(short, { action });
 }
 
 async function downloadZip() {
@@ -1431,7 +2479,7 @@ async function downloadZip() {
 
     const { files, skipped } = await outputFiles();
     save(zip(files), state.settings.name + '.zip');
-    doneStatus(`Downloaded ${state.settings.name}.zip: ${files.map((file) => file.name).join(', ')}`, skipped);
+    doneStatus(`Downloaded ${state.settings.name}.zip: ${files.map((file) => file.name).join(', ')}`, skipped, `Exported ${state.settings.name}.zip`);
 }
 
 async function downloadImage() {
@@ -1560,6 +2608,7 @@ async function showProject(id) {
 
     openRun = run;
     state.loading = true;
+    clearHistory();
     state.project = { id: project.id, name: project.name, created: project.created, folder: project.folder };
     state.settings = { ...DEFAULTS, ...project.settings };
     state.selected = null;
@@ -1606,6 +2655,7 @@ async function startProject() {
     openRun = ++openAsked;
     state.loading = false;
     opened = '';
+    clearHistory();
     state.project = null;
     state.sprites = [];
     resetTracking();
@@ -1669,11 +2719,14 @@ async function publish() {
         await clearOutput(id);
         await Promise.all(files.map((file) => putFile(id, 'output', file.name, file.data)));
     });
-    doneStatus(`Published ${files.length} files to ${project.folder}/output`, skipped);
+    doneStatus(`Published ${files.length} files to ${project.folder}/output`, skipped, `Published ${files.length} files`, { label: 'Show folder', run: () => showFolder(project) });
 }
 
 function tryPublish() {
-    return publish().catch((error) => setStatus(`Couldn't publish: ${error.message}`, true));
+    return publish().catch((error) => {
+        setStatus(`Couldn't publish: ${error.message}`, true);
+        toast(`Couldn't publish: ${error.message}`, { error: true });
+    });
 }
 
 function renderProjectName() {
@@ -1735,15 +2788,16 @@ function timeAgo(time) {
     return hit ? hit[1] : new Date(time).toLocaleDateString();
 }
 
-function describeProject(project) {
+function describeContents(project) {
     const info = project.summary || { sprites: 0 };
     const pages = info.pages ? `${info.pages} page${info.pages === 1 ? '' : 's'}` : null;
 
-    return [`${info.sprites} sprite${info.sprites === 1 ? '' : 's'}`, pages, info.size, timeAgo(project.updated)].filter(Boolean).join(' · ');
+    return [`${info.sprites} sprite${info.sprites === 1 ? '' : 's'}`, pages, info.size].filter(Boolean).join(', ');
 }
 
 async function removeProject(project) {
-    if (!confirm(`Delete "${project.name}" and its folder (projects/${project.id})? This can't be undone.`)) {
+    const sure = await ask(`Delete "${project.name}"?`, `Its folder, projects/${project.id}, is deleted with every sprite and export in it. This can't be undone.`, 'Delete project');
+    if (!sure) {
         return;
     }
     await addsDone();
@@ -1776,21 +2830,33 @@ async function copyProject(project) {
     renderRecent();
 }
 
-function projectRow(project) {
+function showFolder(project) {
+    return revealProject(project.id).catch((error) => setStatus(`Couldn't open the folder: ${error.message}`, true));
+}
+
+function projectImage(project) {
+    const hasPages = project.summary && project.summary.pages;
+
+    return hasPages ? h('img', { src: thumbUrl(project), alt: '' }) : null;
+}
+
+function projectCard(project) {
     const isOpen = state.project && state.project.id === project.id;
     const open = () => {
         closeProjects();
         openProject(project.id);
     };
 
-    return h('div', { class: 'project-row' + (isOpen ? ' open' : '') },
-        h('button', { class: 'project-thumb', onclick: open }, project.summary && project.summary.pages ? h('img', { src: thumbUrl(project), alt: '' }) : null),
+    return h('div', { class: 'project-card' + (isOpen ? ' open' : '') },
+        h('button', { class: 'project-thumb', 'aria-label': `Open ${project.name}`, onclick: open }, projectImage(project)),
         h('div', { class: 'project-text' },
-            h('button', { class: 'project-title', onclick: open }, project.name, isOpen ? h('span', { class: 'tag' }, 'open') : null),
-            h('span', { class: 'project-meta' }, `projects/${project.id} · ${describeProject(project)}`)),
-        h('button', { class: 'button flat', title: 'Make a copy of this project with its sprites and settings', onclick: () => copyProject(project) }, 'Duplicate'),
-        h('button', { class: 'button flat', title: 'Open the project folder in your file manager', onclick: () => revealProject(project.id).catch((error) => setStatus(`Couldn't open the folder: ${error.message}`, true)) }, 'Show folder'),
-        h('button', { class: 'button flat', title: 'Delete project folder', onclick: () => removeProject(project) }, 'Delete'));
+            h('button', { class: 'project-title', title: `projects/${project.id}`, onclick: open }, project.name, isOpen ? h('span', { class: 'tag' }, 'Open') : null),
+            h('span', { class: 'project-meta' }, describeContents(project)),
+            h('span', { class: 'project-meta' }, `Edited ${timeAgo(project.updated)}`)),
+        h('div', { class: 'project-actions' },
+            iconButton('copy', 'Duplicate this project', () => copyProject(project)),
+            iconButton('folder', 'Show its folder', () => showFolder(project)),
+            iconButton('trash', 'Delete this project', () => removeProject(project))));
 }
 
 async function fetchList() {
@@ -1804,15 +2870,22 @@ async function fetchList() {
 async function renderProjects() {
     const { folder, projects, offline } = await fetchList();
     const empty = offline ? 'Projects need the local server: run npm start in the Atlas Packer folder.' : 'No projects yet. One gets saved as soon as you add sprites or link a folder.';
-    $('#project-list').replaceChildren(...(projects.length ? projects.map(projectRow) : [h('p', { class: 'list-empty' }, empty)]));
+    $('#project-list').replaceChildren(...(projects.length ? projects.map(projectCard) : [h('p', { class: 'list-empty' }, empty)]));
     $('#projects-folder').textContent = folder || '(no server)';
 }
 
 async function renderRecent() {
     const projects = (await fetchList()).projects.slice(0, 4);
     $('#recent').hidden = !projects.length;
-    $('#recent-list').replaceChildren(...projects.map((project) => h('button', { class: 'recent', onclick: () => openProject(project.id) },
-        h('span', {}, project.name), h('span', { class: 'project-meta' }, describeProject(project)))));
+    $('#recent-list').replaceChildren(...projects.map((project) => h('button', { class: 'recent', title: describeContents(project), onclick: () => openProject(project.id) },
+        h('span', { class: 'project-thumb' }, projectImage(project)),
+        h('span', { class: 'recent-text' }, h('b', {}, project.name), h('small', {}, describeRecent(project))))));
+}
+
+function describeRecent(project) {
+    const count = project.summary ? project.summary.sprites : 0;
+
+    return `${count} sprite${count === 1 ? '' : 's'}, ${timeAgo(project.updated)}`;
 }
 
 function showProjects() {
@@ -1829,11 +2902,119 @@ function closeProjects() {
 function bindProjects() {
     $('#projects-new').addEventListener('click', newProject);
     $('#projects-close').addEventListener('click', closeProjects);
-    $('#projects').addEventListener('click', (event) => {
-        if (event.target === $('#projects')) {
-            closeProjects();
+    closeOnBackdrop($('#projects'));
+}
+
+const ART_MS = 130;
+
+function playArt() {
+    const canvas = $('#drop-art');
+    const draw = makeArt(canvas);
+    let step = 0;
+    draw(step);
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        return;
+    }
+
+    setInterval(() => {
+        if (canvas.clientWidth && !document.hidden) {
+            step++;
+            draw(step);
+        }
+    }, ART_MS);
+}
+
+function closeOnBackdrop(dialog) {
+    dialog.addEventListener('click', (event) => {
+        if (event.target === dialog) {
+            dialog.close();
         }
     });
+}
+
+const SHORTCUTS = [
+    ['Zoom in or out', ['+', '−']],
+    ['Zoom with the wheel', [MOD, 'Scroll']],
+    ['Fit the page', ['0']],
+    ['Zoom to the selected sprite', ['F']],
+    ['Move around', ['Space', 'Drag']],
+    ['Previous or next page', ['PgUp', 'PgDn']],
+    ['Pick the sprite above or below', ['↑', '↓']],
+    ['Pick several sprites', ['Shift', MOD, 'Click']],
+    ['Pick every sprite', [MOD, 'A']],
+    ['Unselect', ['Esc']],
+    ['Undo', [MOD, 'Z']],
+    ['Redo', [MOD, 'Shift', 'Z']],
+    ['Remove the selected sprite', ['Del']],
+    ['Copy a sprite\'s name', ['Double-click']],
+    ['Paste images', [MOD, 'V']],
+    ['Projects', [MOD, 'O']],
+    ['Save now', [MOD, 'S']],
+    ['Publish', [MOD, 'P']],
+    ['Dark or light mode', ['T']],
+    ['This list', ['?']],
+];
+
+function showKeys() {
+    $('#keys').showModal();
+}
+
+function bindDialogs() {
+    $('#key-list').replaceChildren(...SHORTCUTS.flatMap(([label, keys]) => [
+        h('span', {}, label),
+        h('span', {}, keys.flatMap((key) => [h('kbd', {}, key), ' '])),
+    ]));
+    $('#open-keys').addEventListener('click', showKeys);
+    $('#keys-close').addEventListener('click', () => $('#keys').close());
+    $('#ask-cancel').addEventListener('click', () => $('#ask').close());
+    $('#ask-ok').addEventListener('click', () => $('#ask').close('ok'));
+    closeOnBackdrop($('#keys'));
+    closeOnBackdrop($('#ask'));
+}
+
+function toggleMenu(open) {
+    $('#export-menu').hidden = !open;
+    $('#export-more').setAttribute('aria-expanded', String(open));
+}
+
+function bindMenu() {
+    $('#export-more').addEventListener('click', () => toggleMenu($('#export-menu').hidden));
+    window.addEventListener('click', (event) => {
+        if (!event.target.closest('#export-more')) {
+            toggleMenu(false);
+        }
+    });
+}
+
+function setListView(name) {
+    state.view.list = name;
+    store.set(VIEW_KEY, state.view);
+    $('#sprite-list').classList.toggle('grid', name === 'grid');
+    for (const button of document.querySelectorAll('#list-view button')) {
+        button.classList.toggle('active', button.dataset.view === name);
+        button.setAttribute('aria-pressed', String(button.dataset.view === name));
+    }
+}
+
+// on small windows the side panels slide over the page
+function bindPanels() {
+    for (const button of document.querySelectorAll('#inspector-tabs button')) {
+        button.addEventListener('click', () => setTab(button.dataset.tab));
+    }
+    for (const button of document.querySelectorAll('#list-view button')) {
+        button.addEventListener('click', () => setListView(button.dataset.view));
+    }
+    $('#toggle-sprites').addEventListener('click', () => {
+        document.body.classList.toggle('show-sprites');
+        document.body.classList.remove('show-inspector');
+    });
+    $('#toggle-inspector').addEventListener('click', () => {
+        document.body.classList.toggle('show-inspector');
+        document.body.classList.remove('show-sprites');
+        playAnimation();
+    });
+    setListView(state.view.list === 'grid' ? 'grid' : 'list');
+    setTab('atlas');
 }
 
 function setTheme(theme) {
@@ -1897,8 +3078,8 @@ function bindDrop() {
     window.addEventListener('drop', (event) => {
         event.preventDefault();
         viewport.classList.remove('drop-target');
-        if($('#projects').open) {
-            setStatus('Close the project list first, then drop the images', true);
+        if(dialogOpen()) {
+            setStatus('Close the window on top first, then drop the images', true);
             return;
         }
 
@@ -1910,13 +3091,9 @@ function bindButtons() {
     const clicks = {
         '#add-files': () => $('#file-input').click(),
         '#add-folder': () => $('#folder-input').click(),
-        '#clear': () => {
-            forget(state.sprites);
-            state.sprites = [];
-            state.unreadable = new Set();
-            state.selected = null;
-            repack();
-        },
+        '#clear': clearSprites,
+        '#undo': undo,
+        '#redo': redo,
         '#project-name': startRename,
         '#open-projects': showProjects,
         '#download-zip': downloadZip,
@@ -1928,6 +3105,9 @@ function bindButtons() {
     };
     for (const [selector, run] of Object.entries(clicks)) {
         $(selector).addEventListener('click', run);
+    }
+    for (const button of document.querySelectorAll('[data-sample]')) {
+        button.addEventListener('click', addSamples);
     }
     for (const button of document.querySelectorAll('[data-click]')) {
         button.addEventListener('click', () => $('#' + button.dataset.click).click());
@@ -1964,25 +3144,47 @@ function bindKeys() {
         ArrowUp: () => moveSelection(-1),
         t: toggleTheme,
         f: focusSelected,
+        '?': showKeys,
+        Escape: unselect,
     };
     const ctrlKeys = {
         s: () => saveNow().then((saved) => saved && setStatus(state.project ? `Saved "${state.project.name}"` : 'Nothing to save yet')),
         o: showProjects,
         p: tryPublish,
     };
+    // these already mean something while typing
+    const editKeys = {
+        z: (event) => (event.shiftKey ? redo() : undo()),
+        y: redo,
+        a: pickAll,
+    };
+    const isTyping = (target) => target.matches('input:not([type=range], [type=checkbox]), textarea');
     window.addEventListener('keydown', (event) => {
+        const editRun = (event.ctrlKey || event.metaKey) && !isTyping(event.target) && editKeys[event.key.toLowerCase()];
+        if (editRun && !dialogOpen()) {
+            event.preventDefault();
+            editRun(event);
+            return;
+        }
         const ctrlRun = (event.ctrlKey || event.metaKey) && ctrlKeys[event.key.toLowerCase()];
         if (ctrlRun) {
             event.preventDefault();
-            ctrlRun();
+            if (!dialogOpen()) {
+                ctrlRun();
+            }
             return;
         }
         if (/^(INPUT|SELECT|TEXTAREA)$/.test(event.target.tagName) || event.ctrlKey || event.metaKey) {
             return;
         }
 
-        // the projects list is open on top, don't delete sprites behind it
-        if($('#projects').open) {
+        // something is open on top, don't delete sprites behind it
+        if(dialogOpen()) {
+            return;
+        }
+
+        if(event.key === 'Escape' && !$('#export-menu').hidden) {
+            toggleMenu(false);
             return;
         }
 
@@ -2103,6 +3305,12 @@ function watchDisk() {
 }
 
 renderSettings();
+renderHistory();
+bindSplit();
+bindPanels();
+bindMenu();
+bindDialogs();
+playArt();
 bindView();
 bindPan();
 bindDrop();

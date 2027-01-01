@@ -25,9 +25,17 @@ You can also set:
 * ignore patterns like `*_old.png` or `temp/**` for files that shouldn't go in the atlas
 * reduce border artifacts, which gives the clear pixels around each sprite its edge colour so smoothed or scaled sprites don't get dark outlines (nothing visible changes)
 
-Click a sprite and the Selected sprite panel lets you give it its own pivot point or 9-slice borders. The borders go into the JSON as `scale9Borders`, which Phaser's NineSlice reads straight from the atlas, so `this.add.nineslice(x, y, 'atlas', 'ui/panel', 300, 120)` stretches properly without passing the borders yourself. Pixi gets them as `borders`, Spine and libGDX as a `split` line, and Unity as the sprite borders in the .tpsheet.
+Click a sprite and the Sprite tab lets you give it its own pivot point or 9-slice borders. The borders go into the JSON as `scale9Borders`, which Phaser's NineSlice reads straight from the atlas, so `this.add.nineslice(x, y, 'atlas', 'ui/panel', 300, 120)` stretches properly without passing the borders yourself. Pixi gets them as `borders`, Spine and libGDX as a `split` line, and Unity as the sprite borders in the .tpsheet.
 
-Reset settings at the bottom of the settings panel puts everything back to the defaults, but keeps the atlas name and linked folder.
+If you already have a sprite sheet, add it, click it and press Split into frames. It guesses the frame size, and you can change that, the margin and the gap. Empty frames are left out, and the rest replace the sheet as numbered sprites, so they play as an animation right away.
+
+Click a sprite's name in the Sprite tab to rename it. A slash puts it in a folder, like `hero/run_01`. Renaming and splitting are off while a folder is linked, because the sprites always match the files in it.
+
+To change several sprites at once, hold Shift or Ctrl (Cmd on a Mac) while you click them, then set one pivot point for all of them or remove them together.
+
+Ctrl+Z undoes the last change, like a removed sprite, a replaced image or a setting, and Ctrl+Shift+Z brings it back. The steps are forgotten when you open another project or reload the page.
+
+Reset settings at the bottom of the Atlas tab puts everything back to the defaults, but keeps the atlas name and linked folder.
 
 PNG output is lossless. Browsers quietly change the colour of half transparent pixels when you draw on a canvas, so the packer reads the images and writes the PNG itself to keep every pixel exactly as it was. WebP is there too if you want smaller files and don't mind a little loss, and JPEG for backgrounds and other art with no transparency (clear areas come out black). Both have a quality setting from 1 to 100, 92 by default, lower means smaller files.
 
@@ -39,9 +47,9 @@ You can export as a Phaser 3 multiatlas, or as TexturePacker style JSON Hash or 
 * Unity `.tpsheet`, which needs the free TexturePacker Importer from the Asset Store
 * CSS sprites, one class per sprite. Characters a class can't have turn into a dash, so `hero/run` is `atlas-hero-run`. If you also have a `hero-run`, that one keeps the class and `hero/run` gets `atlas-hero_2frun`, with its name in a comment next to it
 
-The settings panel shows the code to load whichever one you picked. For Phaser, if you have numbered frames like `run_01` and `run_02`, they also go into an `atlas_anims.json` file that `this.load.animation` reads, so every animation is ready to `play` without writing `anims.create` yourself.
+The Code tab shows the code to load whichever one you picked. For Phaser, if you have numbered frames like `run_01` and `run_02`, they also go into an `atlas_anims.json` file that `this.load.animation` reads, so every animation is ready to `play` without writing `anims.create` yourself.
 
-Numbered frames also show up under Animation preview, where you can watch them play. The frame rate you set there is the one the Phaser animation file and the Pixi code use.
+Numbered frames also show up in the Animation tab, where you can watch them play. The frame rate you set there is the one the Phaser animation file and the Pixi code use.
 
 ## Running it
 
