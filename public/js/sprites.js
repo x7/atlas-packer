@@ -30,9 +30,11 @@ export function frameName(path, { keepFolders, stripExtension }) {
 }
 
 export async function loadSprite(file, path) {
-    const image = await decode(file);
+    // a dropped file can't be read anymore once it's edited, moved or deleted on disk, and undo and rename save it again
+    const blob = new Blob([await file.arrayBuffer()], { type: file.type });
+    const image = await decode(blob);
 
-    return { id: nextId++, path, blob: file, file: file.name || path.split('/').pop(), bytes: file.size, image, source: toCanvas(image), width: image.width, height: image.height, cache: new Map() };
+    return { id: nextId++, path, blob, file: file.name || path.split('/').pop(), bytes: file.size, image, source: toCanvas(image), width: image.width, height: image.height, cache: new Map() };
 }
 
 function opaqueBounds(data, width, height, threshold) {
